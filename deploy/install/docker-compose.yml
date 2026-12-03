@@ -70,6 +70,7 @@ services:
       RESPONSE_ENABLED: ${RESPONSE_ENABLED:-false}
       # 隔离主机时放行的 server 地址（IP:8081）；不配则不隔离主机，其余处置照常
       ISOLATION_ALLOW: ${ISOLATION_ALLOW:-}
+      SSH_MANAGEMENT_NETWORKS: ${SSH_MANAGEMENT_NETWORKS:-}
       # 自主响应：确定性信号命中直接遏制，默认关闭；SCOPE=lab 只处置涉及实验等级主机的攻击，all 不限
       CONTAINMENT_ENABLED: ${CONTAINMENT_ENABLED:-false}
       CONTAINMENT_SCOPE: ${CONTAINMENT_SCOPE:-lab}

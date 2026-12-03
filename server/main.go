@@ -120,6 +120,12 @@ func main() {
 	assetEngine := startAssetMap(ctx, db, client, llmFor, conf)
 
 	hub := response.NewHub(client, os.Getenv("RESPONSE_ENABLED") == "true")
+	managementNetworks, err := response.ParseManagementNetworks(os.Getenv("SSH_MANAGEMENT_NETWORKS"))
+	if err != nil {
+		slog.Error("SSH 管理通道保护配置无效", "err", err)
+		os.Exit(1)
+	}
+	hub.ManagementNetworks = managementNetworks
 	hub.Signer = commandSigner(hub.Enabled)
 	allowlist := isolationAllowlist()
 	triageEngine := startTriage(ctx, db, client, rules, llmFor, hub, allowlist)
@@ -482,10 +488,11 @@ func startContainment(ctx context.Context, db *sql.DB, client *ent.Client, hub *
 	}
 	engine := &containment.Engine{
 		DB: client, SQL: db, Hub: hub, AllowEndpoints: allowlist, Scope: scope,
-		TTL:        time.Duration(getenvInt("CONTAINMENT_TTL_HOURS", 24)) * time.Hour,
-		MaxPerHour: getenvInt("CONTAINMENT_MAX_PER_HOUR", 10),
-		Interval:   5 * time.Second,
-		LLM:        llm,
+		RequireBlockApproval: true,
+		TTL:                  time.Duration(getenvInt("CONTAINMENT_TTL_HOURS", 24)) * time.Hour,
+		MaxPerHour:           getenvInt("CONTAINMENT_MAX_PER_HOUR", 10),
+		Interval:             5 * time.Second,
+		LLM:                  llm,
 	}
 	slog.Info("自主响应已开启", "scope", scope, "ttl", engine.TTL, "maxPerHour", engine.MaxPerHour)
 	go cluster.RunLeader(ctx, db, "containment", engine.Run)

@@ -45,8 +45,9 @@ type Engine struct {
 	SQL *sql.DB
 	Hub *response.Hub
 	// 隔离主机时放行的地址（ISOLATION_ALLOW），为空则不做隔离，同时用来挡住封锁 server 自己
-	AllowEndpoints []string
-	Scope          string
+	AllowEndpoints       []string
+	Scope                string
+	RequireBlockApproval bool
 	// 租约长度：从最后一条证据算起
 	TTL time.Duration
 	// 一小时内最多执行的处置数，超出熔断
@@ -94,6 +95,9 @@ func (e *Engine) Run(ctx context.Context) {
 }
 
 func (e *Engine) Tick(ctx context.Context) error {
+	if err := e.expireProposals(ctx); err != nil {
+		return err
+	}
 	if err := e.reconcile(ctx); err != nil {
 		return err
 	}
@@ -508,13 +512,24 @@ func (e *Engine) scoped(ctx context.Context, involved ...*ent.Asset) (string, er
 // decide 一条计划处置落表：已有生效或待确认租约就续期；人工在最后一条证据之后解除过、或这条告警已经为它做过决定，
 // 就不再动；否则新决定，能执行就下发。last 是告警最后一条证据的时间
 func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a action, last time.Time) error {
+	if e.RequireBlockApproval {
+		return e.withDispatchLock(ctx, func() error { return e.recordDecision(ctx, al, source, a, last) })
+	}
+	return e.recordDecision(ctx, al, source, a, last)
+}
+
+func (e *Engine) recordDecision(ctx context.Context, al *ent.Alert, source *ent.Asset, a action, last time.Time) error {
+	var blockTargetErr error
+	if a.kind == "block_network" {
+		_, blockTargetErr = e.Hub.NormalizeBlockTarget(a.target, e.AllowEndpoints)
+	}
 	key, expires := a.key(), last.Add(e.TTL)
 	active, err := e.DB.Containment.Query().
 		Where(entcontainment.KeyEQ(key), entcontainment.StateIn(entcontainment.StatePending, entcontainment.StateActive)).
 		Only(ctx)
 	switch {
 	case err == nil:
-		if _, lease := leases[a.kind]; lease && active.LiftCommandID == nil && (active.ExpiresAt == nil || expires.After(*active.ExpiresAt)) {
+		if _, lease := leases[a.kind]; lease && blockTargetErr == nil && active.ApprovedAt == nil && active.LiftCommandID == nil && (active.ExpiresAt == nil || expires.After(*active.ExpiresAt)) {
 			return active.Update().SetExpiresAt(expires).Exec(ctx)
 		}
 		return nil
@@ -527,6 +542,11 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 	}
 	if a.kind == "kill_process" {
 		preds = append(preds, entcontainment.StateIn(entcontainment.StateExecuted, entcontainment.StateFailed))
+	}
+	if a.kind == "block_network" {
+		preds = append(preds,
+			entcontainment.StateEQ(entcontainment.StateProposed),
+			entcontainment.And(entcontainment.StateEQ(entcontainment.StateRejected), entcontainment.EndedAtGTE(last)))
 	}
 	decided, err := e.DB.Containment.Query().
 		Where(entcontainment.KeyEQ(key), entcontainment.Or(preds...)).
@@ -567,6 +587,9 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 		req.ProcessGUID, req.PID = &guid, a.pid
 	case "block_network", "quarantine_file", "disable_account", "isolate_container":
 		target, err := response.NormalizeTarget(a.kind, a.target, response.ProtectedAddrs(e.AllowEndpoints))
+		if a.kind == "block_network" {
+			err = blockTargetErr
+		}
 		if err != nil {
 			if err := create.SetState(entcontainment.StateSkipped).SetReason("目标不能处置：" + err.Error()).Exec(ctx); err != nil && !ent.IsConstraintError(err) {
 				return err
@@ -574,6 +597,12 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 			return nil
 		}
 		req.Target = target
+	}
+	if a.kind == "block_network" && e.RequireBlockApproval {
+		if err := create.SetState(entcontainment.StateProposed).SetReason(a.why).Exec(ctx); err != nil && !ent.IsConstraintError(err) {
+			return err
+		}
+		return nil
 	}
 	if held, err := e.fuse(ctx, a); err != nil || held != "" {
 		if err != nil {
@@ -603,6 +632,11 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 		return err
 	}
 
+	return e.dispatch(ctx, c, a, req)
+}
+
+func (e *Engine) dispatch(ctx context.Context, c *ent.Containment, a action, req response.Request) error {
+	cmdID := req.CommandID
 	cmd, issueErr := e.Hub.Issue(ctx, req)
 	if (issueErr != nil && !errors.Is(issueErr, response.ErrDeliveryUnknown) && cmd == nil) ||
 		(cmd != nil && (cmd.Status == "failed" || cmd.Status == "unsupported")) {
@@ -616,7 +650,7 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 				clearCmd = true
 			}
 		}
-		audit.System(ctx, e.DB, "containment_failed", al.ID.String(), a.asset.Hostname+" "+a.kind+" "+a.target+"："+detail)
+		audit.System(ctx, e.DB, "containment_failed", c.AlertID.String(), a.asset.Hostname+" "+a.kind+" "+a.target+"："+detail)
 		reason := a.why + "；下发失败：" + detail
 		if issueErr == nil && cmd != nil {
 			reason = appendReasonOnce(a.why, detail)
@@ -679,7 +713,7 @@ ORDER BY e.ts DESC LIMIT 1`, asset, guid, since.Add(-time.Minute), e.now(), strc
 // 否则几台没装 agent 的受害主机就能把熔断顶满
 func (e *Engine) fuse(ctx context.Context, a action) (string, error) {
 	executed, err := e.DB.Containment.Query().
-		Where(entcontainment.CreatedAtGTE(e.now().Add(-time.Hour)),
+		Where(dispatchedSince(e.now().Add(-time.Hour)),
 			entcontainment.StateIn(entcontainment.StatePending, entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted)).
 		Count(ctx)
 	if err != nil {
@@ -760,7 +794,15 @@ func (e *Engine) expire(ctx context.Context) error {
 		reviewed := prevFailedID != uuid.Nil
 		reason := c.Reason
 		if !reviewed {
+			var blockTargetErr error
+			if c.Kind == "block_network" {
+				_, blockTargetErr = e.Hub.NormalizeBlockTarget(c.Target, e.AllowEndpoints)
+			}
 			switch {
+			case blockTargetErr != nil:
+				reason = appendReasonOnce(reason, "目标受保护或无效，到期解除："+blockTargetErr.Error())
+			case c.ApprovedAt != nil:
+				reason = appendReasonOnce(reason, "人工批准的封禁到期解除")
 			case now.Sub(c.CreatedAt) >= maxLease:
 				reason = appendReasonOnce(reason, "已到最长期限 7 天，不再复核，解除")
 			case e.LLM != nil && e.LLM.Enabled():

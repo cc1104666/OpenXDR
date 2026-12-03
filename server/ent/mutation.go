@@ -12967,6 +12967,7 @@ type ContainmentMutation struct {
 	source_asset_id *uuid.UUID
 	role            *containment.Role
 	state           *containment.State
+	approved_at     *time.Time
 	reason          *string
 	command_id      *uuid.UUID
 	lift_command_id *uuid.UUID
@@ -13625,6 +13626,55 @@ func (m *ContainmentMutation) ResetState() {
 	m.state = nil
 }
 
+// SetApprovedAt sets the "approved_at" field.
+func (m *ContainmentMutation) SetApprovedAt(t time.Time) {
+	m.approved_at = &t
+}
+
+// ApprovedAt returns the value of the "approved_at" field in the mutation.
+func (m *ContainmentMutation) ApprovedAt() (r time.Time, exists bool) {
+	v := m.approved_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldApprovedAt returns the old "approved_at" field's value of the Containment entity.
+// If the Containment object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ContainmentMutation) OldApprovedAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldApprovedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldApprovedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldApprovedAt: %w", err)
+	}
+	return oldValue.ApprovedAt, nil
+}
+
+// ClearApprovedAt clears the value of the "approved_at" field.
+func (m *ContainmentMutation) ClearApprovedAt() {
+	m.approved_at = nil
+	m.clearedFields[containment.FieldApprovedAt] = struct{}{}
+}
+
+// ApprovedAtCleared returns if the "approved_at" field was cleared in this mutation.
+func (m *ContainmentMutation) ApprovedAtCleared() bool {
+	_, ok := m.clearedFields[containment.FieldApprovedAt]
+	return ok
+}
+
+// ResetApprovedAt resets all changes to the "approved_at" field.
+func (m *ContainmentMutation) ResetApprovedAt() {
+	m.approved_at = nil
+	delete(m.clearedFields, containment.FieldApprovedAt)
+}
+
 // SetReason sets the "reason" field.
 func (m *ContainmentMutation) SetReason(s string) {
 	m.reason = &s
@@ -13996,7 +14046,7 @@ func (m *ContainmentMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ContainmentMutation) Fields() []string {
-	fields := make([]string, 0, 20)
+	fields := make([]string, 0, 21)
 	if m.created_at != nil {
 		fields = append(fields, containment.FieldCreatedAt)
 	}
@@ -14035,6 +14085,9 @@ func (m *ContainmentMutation) Fields() []string {
 	}
 	if m.state != nil {
 		fields = append(fields, containment.FieldState)
+	}
+	if m.approved_at != nil {
+		fields = append(fields, containment.FieldApprovedAt)
 	}
 	if m.reason != nil {
 		fields = append(fields, containment.FieldReason)
@@ -14091,6 +14144,8 @@ func (m *ContainmentMutation) Field(name string) (ent.Value, bool) {
 		return m.Role()
 	case containment.FieldState:
 		return m.State()
+	case containment.FieldApprovedAt:
+		return m.ApprovedAt()
 	case containment.FieldReason:
 		return m.Reason()
 	case containment.FieldCommandID:
@@ -14140,6 +14195,8 @@ func (m *ContainmentMutation) OldField(ctx context.Context, name string) (ent.Va
 		return m.OldRole(ctx)
 	case containment.FieldState:
 		return m.OldState(ctx)
+	case containment.FieldApprovedAt:
+		return m.OldApprovedAt(ctx)
 	case containment.FieldReason:
 		return m.OldReason(ctx)
 	case containment.FieldCommandID:
@@ -14253,6 +14310,13 @@ func (m *ContainmentMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetState(v)
+		return nil
+	case containment.FieldApprovedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetApprovedAt(v)
 		return nil
 	case containment.FieldReason:
 		v, ok := value.(string)
@@ -14372,6 +14436,9 @@ func (m *ContainmentMutation) ClearedFields() []string {
 	if m.FieldCleared(containment.FieldSourceAssetID) {
 		fields = append(fields, containment.FieldSourceAssetID)
 	}
+	if m.FieldCleared(containment.FieldApprovedAt) {
+		fields = append(fields, containment.FieldApprovedAt)
+	}
 	if m.FieldCleared(containment.FieldCommandID) {
 		fields = append(fields, containment.FieldCommandID)
 	}
@@ -14412,6 +14479,9 @@ func (m *ContainmentMutation) ClearField(name string) error {
 		return nil
 	case containment.FieldSourceAssetID:
 		m.ClearSourceAssetID()
+		return nil
+	case containment.FieldApprovedAt:
+		m.ClearApprovedAt()
 		return nil
 	case containment.FieldCommandID:
 		m.ClearCommandID()
@@ -14474,6 +14544,9 @@ func (m *ContainmentMutation) ResetField(name string) error {
 		return nil
 	case containment.FieldState:
 		m.ResetState()
+		return nil
+	case containment.FieldApprovedAt:
+		m.ResetApprovedAt()
 		return nil
 	case containment.FieldReason:
 		m.ResetReason()

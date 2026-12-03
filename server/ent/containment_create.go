@@ -147,6 +147,20 @@ func (_c *ContainmentCreate) SetState(v containment.State) *ContainmentCreate {
 	return _c
 }
 
+// SetApprovedAt sets the "approved_at" field.
+func (_c *ContainmentCreate) SetApprovedAt(v time.Time) *ContainmentCreate {
+	_c.mutation.SetApprovedAt(v)
+	return _c
+}
+
+// SetNillableApprovedAt sets the "approved_at" field if the given value is not nil.
+func (_c *ContainmentCreate) SetNillableApprovedAt(v *time.Time) *ContainmentCreate {
+	if v != nil {
+		_c.SetApprovedAt(*v)
+	}
+	return _c
+}
+
 // SetReason sets the "reason" field.
 func (_c *ContainmentCreate) SetReason(v string) *ContainmentCreate {
 	_c.mutation.SetReason(v)
@@ -435,6 +449,10 @@ func (_c *ContainmentCreate) createSpec() (*Containment, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.State(); ok {
 		_spec.SetField(containment.FieldState, field.TypeEnum, value)
 		_node.State = value
+	}
+	if value, ok := _c.mutation.ApprovedAt(); ok {
+		_spec.SetField(containment.FieldApprovedAt, field.TypeTime, value)
+		_node.ApprovedAt = &value
 	}
 	if value, ok := _c.mutation.Reason(); ok {
 		_spec.SetField(containment.FieldReason, field.TypeString, value)

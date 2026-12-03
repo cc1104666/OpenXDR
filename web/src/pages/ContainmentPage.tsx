@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, App, Button, Card, Descriptions, Input, Popconfirm, Select, Space, Table, Tag, Tooltip, Typography } from 'antd'
 import { useState } from 'react'
 import { Link } from 'react-router'
-import { fetchContainments, fetchContainmentStatus, liftContainment, type Containment, type ContainmentState } from '../api'
+import { fetchContainments, fetchContainmentStatus, liftContainment, reviewContainment, type Containment, type ContainmentState } from '../api'
 import { useSession } from '../app/session'
 import { EmptyHint } from '../components/Ago'
 import { HostLink } from '../components/HostLink'
@@ -13,6 +13,9 @@ import { CommandStatusTag, commandKind, errText, fmtTime } from '../components/f
 import { useI18n, type MsgKey } from '../i18n'
 
 const STATE: Record<ContainmentState, { key: MsgKey; color: string }> = {
+  proposed: { key: 'cmtProposed', color: 'gold' },
+  rejected: { key: 'cmtRejected', color: 'default' },
+  proposal_expired: { key: 'cmtProposalExpired', color: 'default' },
   pending: { key: 'cmtPending', color: 'processing' },
   active: { key: 'cmtActive', color: 'red' },
   executed: { key: 'cmtExecuted', color: 'volcano' },
@@ -61,6 +64,17 @@ export function ContainmentPage() {
       message.success(t('cmtLiftDone'))
     } catch (e) {
       message.error(errText(e, t))
+    }
+  }
+
+  const review = async (id: string, approve: boolean) => {
+    try {
+      await reviewContainment(id, approve)
+      message.success(t(approve ? 'cmtApproved' : 'cmtRejected'))
+    } catch (e) {
+      message.error(errText(e, t))
+    } finally {
+      await Promise.all([client.invalidateQueries({ queryKey: ['containments'] }), client.invalidateQueries({ queryKey: ['containment-status'] })])
     }
   }
 
@@ -119,17 +133,26 @@ export function ContainmentPage() {
               },
               {
                 title: t('cmtUntil'), dataIndex: 'expiresAt', width: 165,
-                render: (v: string | null, c) => (c.endedAt ? <Tooltip title={c.liftedBy ? t('cmtLiftedBy', { who: c.liftedBy }) : undefined}>{fmtTime(c.endedAt)}</Tooltip> : v ? fmtTime(v) : '-'),
+                render: (v: string | null, c) => (c.endedAt ? <Tooltip title={c.liftedBy ? t('cmtLiftedBy', { who: c.liftedBy }) : undefined}>{fmtTime(c.endedAt)}</Tooltip> : c.reviewDeadline ? fmtTime(c.reviewDeadline) : v ? fmtTime(v) : '-'),
               },
               {
                 title: t('cmtSignal'), dataIndex: 'signal', width: 200, ellipsis: true,
                 render: (v: string, c) => (c.incidentId ? <Link to={`/incidents/${c.incidentId}`}>{v}</Link> : v),
               },
-              ...(canWrite
+              ...(canWrite || data?.items.some(c => c.reviewable)
                 ? [{
-                    title: t('actions'), width: 100,
+                    title: t('actions'), width: 170,
                     fixed: wideTable ? 'right' as const : undefined,
-                    render: (_: unknown, c: Containment) => c.liftable && (
+                    render: (_: unknown, c: Containment) => c.reviewable ? (
+                      <TableActions>
+                        <Popconfirm title={t('cmtApproveConfirm', { target: c.target })} onConfirm={() => review(c.id, true)}>
+                          <Button type="link" danger size="small">{t('cmtApprove')}</Button>
+                        </Popconfirm>
+                        <Popconfirm title={t('cmtRejectConfirm')} onConfirm={() => review(c.id, false)}>
+                          <Button type="link" size="small">{t('cmtReject')}</Button>
+                        </Popconfirm>
+                      </TableActions>
+                    ) : canWrite && c.liftable && (
                       <TableActions>
                         <Popconfirm
                           title={t(c.state === 'active' ? 'cmtLiftConfirm' : 'cmtRestoreConfirm')}

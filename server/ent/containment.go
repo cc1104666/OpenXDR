@@ -44,6 +44,8 @@ type Containment struct {
 	Role containment.Role `json:"role,omitempty"`
 	// State holds the value of the "state" field.
 	State containment.State `json:"state,omitempty"`
+	// ApprovedAt holds the value of the "approved_at" field.
+	ApprovedAt *time.Time `json:"approved_at,omitempty"`
 	// Reason holds the value of the "reason" field.
 	Reason string `json:"reason,omitempty"`
 	// CommandID holds the value of the "command_id" field.
@@ -72,7 +74,7 @@ func (*Containment) scanValues(columns []string) ([]any, error) {
 			values[i] = new(sql.NullInt64)
 		case containment.FieldKind, containment.FieldTarget, containment.FieldKey, containment.FieldSignal, containment.FieldRole, containment.FieldState, containment.FieldReason, containment.FieldLiftedBy:
 			values[i] = new(sql.NullString)
-		case containment.FieldCreatedAt, containment.FieldExpiresAt, containment.FieldEndedAt:
+		case containment.FieldCreatedAt, containment.FieldApprovedAt, containment.FieldExpiresAt, containment.FieldEndedAt:
 			values[i] = new(sql.NullTime)
 		case containment.FieldID, containment.FieldAssetID, containment.FieldAlertID:
 			values[i] = new(uuid.UUID)
@@ -177,6 +179,13 @@ func (_m *Containment) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field state", values[i])
 			} else if value.Valid {
 				_m.State = containment.State(value.String)
+			}
+		case containment.FieldApprovedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field approved_at", values[i])
+			} else if value.Valid {
+				_m.ApprovedAt = new(time.Time)
+				*_m.ApprovedAt = value.Time
 			}
 		case containment.FieldReason:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -305,6 +314,11 @@ func (_m *Containment) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("state=")
 	builder.WriteString(fmt.Sprintf("%v", _m.State))
+	builder.WriteString(", ")
+	if v := _m.ApprovedAt; v != nil {
+		builder.WriteString("approved_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
 	builder.WriteString(", ")
 	builder.WriteString("reason=")
 	builder.WriteString(_m.Reason)

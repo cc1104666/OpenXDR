@@ -37,7 +37,8 @@ func (Containment) Fields() []ent.Field {
 		// pending 指令已投递待回执确认 / active 生效中（封锁、隔离主机这类可逆处置的租约）/ expired 到期已解除 /
 		// executed 一次性处置已生效（结束进程、隔离文件、锁定账号：自动恢复比不恢复更危险，只能人工恢复）/
 		// lifted 人工解除或恢复 / held 熔断挡下 / skipped 不该自动处置 / failed 下发或执行失败
-		field.Enum("state").Values("pending", "active", "expired", "executed", "lifted", "held", "skipped", "failed"),
+		field.Enum("state").Values("pending", "active", "expired", "executed", "lifted", "held", "skipped", "failed", "proposed", "rejected", "proposal_expired"),
+		field.Time("approved_at").Optional().Nillable(),
 		field.Text("reason"),
 		field.UUID("command_id", uuid.UUID{}).Optional().Nillable(),
 		field.UUID("lift_command_id", uuid.UUID{}).Optional().Nillable(),

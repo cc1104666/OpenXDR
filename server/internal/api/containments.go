@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -23,9 +24,10 @@ import (
 // Containments 自主响应的决策记录、熔断状态与人工解除。engine 为 nil 表示未开启（记录照样可查、可解除）
 func Containments(db *ent.Client, hub *response.Hub, engine *containment.Engine) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/containments", listContainments(db))
+	mux.HandleFunc("GET /api/containments", listContainments(db, engine))
 	mux.HandleFunc("GET /api/containments/status", containmentStatus(db, engine))
 	mux.HandleFunc("POST /api/containments/{id}/lift", liftContainment(db, hub))
+	mux.HandleFunc("POST /api/containments/{id}/review", reviewContainment(db, engine))
 	return mux
 }
 
@@ -52,10 +54,12 @@ type containmentRow struct {
 	EndedAt        *time.Time `json:"endedAt"`
 	LiftedBy       *string    `json:"liftedBy"`
 	Liftable       bool       `json:"liftable"`
+	Reviewable     bool       `json:"reviewable"`
+	ReviewDeadline *time.Time `json:"reviewDeadline,omitempty"`
 }
 
 // listContainments 决策记录，按组可见；来源主机在别组时不给主机名
-func listContainments(db *ent.Client) http.HandlerFunc {
+func listContainments(db *ent.Client, engine *containment.Engine) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s, ok := requireScope(w, r, db, "viewer")
 		if !ok {
@@ -105,8 +109,26 @@ func listContainments(db *ent.Client) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if engine != nil && engine.RequireBlockApproval && hasBlockProposals(out) {
+			admin, ok := requireScope(w, r, db, "admin")
+			if !ok {
+				return
+			}
+			for i, row := range out {
+				out[i].Reviewable = row.ReviewDeadline != nil && row.ReviewDeadline.After(time.Now()) && admin.has(row.AssetID)
+			}
+		}
 		writeJSON(w, map[string]any{"items": out, "total": total})
 	}
+}
+
+func hasBlockProposals(rows []containmentRow) bool {
+	for _, row := range rows {
+		if row.ReviewDeadline != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func containmentRows(r *http.Request, db *ent.Client, s scope, rows []*ent.Containment) ([]containmentRow, error) {
@@ -145,6 +167,10 @@ func containmentRows(r *http.Request, db *ent.Client, s scope, rows []*ent.Conta
 			Kind: c.Kind, Target: c.Target, PID: c.Pid, Signal: c.Signal, AlertID: c.AlertID, IncidentID: c.IncidentID,
 			Role: string(c.Role), State: string(c.State), Reason: c.Reason, CommandID: c.CommandID,
 			ExpiresAt: c.ExpiresAt, EndedAt: c.EndedAt, LiftedBy: c.LiftedBy, Liftable: containment.Liftable(c)}
+		if c.State == entcontainment.StateProposed {
+			deadline := c.CreatedAt.Add(containment.ProposalTTL)
+			row.ReviewDeadline = &deadline
+		}
 		if c.SourceAssetID != nil && s.has(*c.SourceAssetID) {
 			row.SourceHostname = names[*c.SourceAssetID]
 		}
@@ -160,6 +186,39 @@ func containmentRows(r *http.Request, db *ent.Client, s scope, rows []*ent.Conta
 		out[i] = row
 	}
 	return out, nil
+}
+
+func reviewContainment(db *ent.Client, engine *containment.Engine) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := uuid.Parse(r.PathValue("id"))
+		if err != nil {
+			http.Error(w, "无效的处置 ID", http.StatusBadRequest)
+			return
+		}
+		var body struct {
+			Approve *bool `json:"approve"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body) != nil || body.Approve == nil {
+			http.Error(w, "请求无效", http.StatusBadRequest)
+			return
+		}
+		err = engine.ReviewBlock(r.Context(), id, auth.From(r.Context()).Username, audit.RemoteAddr(r), *body.Approve, func(ctx context.Context, assetID uuid.UUID) (bool, error) {
+			s, err := scopeOf(ctx, db, "admin")
+			return s.has(assetID), err
+		})
+		switch {
+		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case ent.IsNotFound(err):
+			http.NotFound(w, r)
+		case errors.Is(err, containment.ErrApprovalForbidden):
+			deny(w, r, "admin")
+		case errors.Is(err, containment.ErrProposalClosed), errors.Is(err, containment.ErrApprovalUnavailable), errors.Is(err, containment.ErrApprovalBlocked):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, "处理封禁审批失败", http.StatusInternalServerError)
+		}
+	}
 }
 
 func ptrID(id *uuid.UUID) uuid.UUID {

@@ -77,6 +77,7 @@ services:
       # 指令签名私钥（gencerts 生成的 command-signing.key），开了 RESPONSE_ENABLED 必须配
       COMMAND_SIGNING_KEY_FILE: ${COMMAND_SIGNING_KEY_FILE:-}
       ISOLATION_ALLOW: ${ISOLATION_ALLOW:-}
+      SSH_MANAGEMENT_NETWORKS: ${SSH_MANAGEMENT_NETWORKS:-}
       # 自动响应：AI 高置信度判恶意时自动隔离主机，默认关闭；开了就是真执行
       AUTO_RESPONSE_ENABLED: ${AUTO_RESPONSE_ENABLED:-false}
       AUTO_RESPONSE_EXEMPT: ${AUTO_RESPONSE_EXEMPT:-}

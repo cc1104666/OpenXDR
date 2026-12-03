@@ -242,6 +242,26 @@ func (_u *ContainmentUpdate) SetNillableState(v *containment.State) *Containment
 	return _u
 }
 
+// SetApprovedAt sets the "approved_at" field.
+func (_u *ContainmentUpdate) SetApprovedAt(v time.Time) *ContainmentUpdate {
+	_u.mutation.SetApprovedAt(v)
+	return _u
+}
+
+// SetNillableApprovedAt sets the "approved_at" field if the given value is not nil.
+func (_u *ContainmentUpdate) SetNillableApprovedAt(v *time.Time) *ContainmentUpdate {
+	if v != nil {
+		_u.SetApprovedAt(*v)
+	}
+	return _u
+}
+
+// ClearApprovedAt clears the value of the "approved_at" field.
+func (_u *ContainmentUpdate) ClearApprovedAt() *ContainmentUpdate {
+	_u.mutation.ClearApprovedAt()
+	return _u
+}
+
 // SetReason sets the "reason" field.
 func (_u *ContainmentUpdate) SetReason(v string) *ContainmentUpdate {
 	_u.mutation.SetReason(v)
@@ -489,6 +509,12 @@ func (_u *ContainmentUpdate) sqlSave(ctx context.Context) (_node int, err error)
 	}
 	if value, ok := _u.mutation.State(); ok {
 		_spec.SetField(containment.FieldState, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.ApprovedAt(); ok {
+		_spec.SetField(containment.FieldApprovedAt, field.TypeTime, value)
+	}
+	if _u.mutation.ApprovedAtCleared() {
+		_spec.ClearField(containment.FieldApprovedAt, field.TypeTime)
 	}
 	if value, ok := _u.mutation.Reason(); ok {
 		_spec.SetField(containment.FieldReason, field.TypeString, value)
@@ -759,6 +785,26 @@ func (_u *ContainmentUpdateOne) SetNillableState(v *containment.State) *Containm
 	if v != nil {
 		_u.SetState(*v)
 	}
+	return _u
+}
+
+// SetApprovedAt sets the "approved_at" field.
+func (_u *ContainmentUpdateOne) SetApprovedAt(v time.Time) *ContainmentUpdateOne {
+	_u.mutation.SetApprovedAt(v)
+	return _u
+}
+
+// SetNillableApprovedAt sets the "approved_at" field if the given value is not nil.
+func (_u *ContainmentUpdateOne) SetNillableApprovedAt(v *time.Time) *ContainmentUpdateOne {
+	if v != nil {
+		_u.SetApprovedAt(*v)
+	}
+	return _u
+}
+
+// ClearApprovedAt clears the value of the "approved_at" field.
+func (_u *ContainmentUpdateOne) ClearApprovedAt() *ContainmentUpdateOne {
+	_u.mutation.ClearApprovedAt()
 	return _u
 }
 
@@ -1039,6 +1085,12 @@ func (_u *ContainmentUpdateOne) sqlSave(ctx context.Context) (_node *Containment
 	}
 	if value, ok := _u.mutation.State(); ok {
 		_spec.SetField(containment.FieldState, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.ApprovedAt(); ok {
+		_spec.SetField(containment.FieldApprovedAt, field.TypeTime, value)
+	}
+	if _u.mutation.ApprovedAtCleared() {
+		_spec.ClearField(containment.FieldApprovedAt, field.TypeTime)
 	}
 	if value, ok := _u.mutation.Reason(); ok {
 		_spec.SetField(containment.FieldReason, field.TypeString, value)

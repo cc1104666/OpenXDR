@@ -417,11 +417,12 @@ server 全部通过环境变量配置，均有默认值：
 | `INTEL_FEED_INTERVAL_HOURS` | `6` | 情报订阅同步周期（小时），订阅条目有效期为它的 8 倍 |
 | `RESPONSE_ENABLED` | `false` | 是否允许下发响应指令；开启后人工处置、Pi 命令、定时任务与自动响应下发的指令都会真执行 |
 | `ISOLATION_ALLOW` | 空 | 隔离主机时放行的地址，必须包含 server 的 gRPC 端点 |
+| `SSH_MANAGEMENT_NETWORKS` | 空 | SSH 管理来源的 IP 或 CIDR，多个值以逗号分隔。平台拒绝封禁与这些网段重叠的目标。配置后封禁仅接受 IP 或 CIDR，避免 Agent 端域名解析命中管理地址。多节点须使用相同配置 |
 | `COMMAND_SIGNING_KEY_FILE` | 空 | 响应指令签名私钥（PKCS#8 PEM Ed25519，`gencerts` 生成）。开启 `RESPONSE_ENABLED` 时必须配置，否则启动失败；未开启时配了也会下发公钥，让 agent 提前固定 |
 | `AUTO_RESPONSE_ENABLED` | `false` | AI 研判高置信度 malicious 时真实隔离涉事主机（依赖 `RESPONSE_ENABLED`，每次决策落审计） |
 | `AUTO_RESPONSE_MIN_CONFIDENCE` | `90` | 触发自动响应的置信度门槛 |
 | `AUTO_RESPONSE_EXEMPT` | 空 | 逗号分隔的主机名，绝不自动隔离 |
-| `CONTAINMENT_ENABLED` | `false` | 自主响应：内网横向喷洒、爆破得手、高级别情报命中等确定性信号命中后，按角色与处置等级直接遏制（隔离实验等级的来源、封锁来源、锁定被攻破的账号、结束恶意进程、隔离恶意文件），不等研判与人工。依赖 `RESPONSE_ENABLED`，见 [自主响应设计](autonomous-response-design.md) |
+| `CONTAINMENT_ENABLED` | `false` | 自主响应。规则识别的封禁目标展示在「自主响应 → 待审批」，由资产所属组的管理员在 1 小时内批准或拒绝。批准后从批准时间起算封禁租约，到期自动解除。依赖 `RESPONSE_ENABLED`，见 [自主响应设计](autonomous-response-design.md) |
 | `CONTAINMENT_SCOPE` | `lab` | `lab` 只处置涉及实验等级主机的攻击（上线初期），`all` 不限 |
 | `CONTAINMENT_TTL_HOURS` | `24` | 处置租约长度，从最后一条证据算起；证据持续就续期。到期时配了模型先请 AI 复核（解除或续期，出错按续期、一小时后再问），没配模型直接解除；租约最长 7 天 |
 | `SELFWATCH_PATRONI_URL` | 空（HA 编排默认 `http://127.0.0.1:8008/config`） | 自身监控：每分钟读本机 Patroni 动态配置与基线比对，被改就出 `xdr:control-plane-change` 告警（改 pg_hba、`*_command`、预加载库等 5 级，其余 3 级）。不配只检查平台节点 agent 掉线（`xdr:core-agent-silent`，4 级） |

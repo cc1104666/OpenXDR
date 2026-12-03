@@ -199,7 +199,11 @@ func TestAllActionsUnknownDelivery(t *testing.T) {
 			if kind == "exec" {
 				issue = h.IssueExec
 			}
-			cmd, err := issue(ctx, Request{AssetID: a.ID, Kind: kind, Cmd: &line})
+			req := Request{AssetID: a.ID, Kind: kind, Cmd: &line}
+			if kind == "block_network" {
+				req.Target = "192.0.2.10"
+			}
+			cmd, err := issue(ctx, req)
 			if err != nil {
 				t.Fatal(err)
 			}

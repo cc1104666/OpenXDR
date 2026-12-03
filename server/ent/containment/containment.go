@@ -41,6 +41,8 @@ const (
 	FieldRole = "role"
 	// FieldState holds the string denoting the state field in the database.
 	FieldState = "state"
+	// FieldApprovedAt holds the string denoting the approved_at field in the database.
+	FieldApprovedAt = "approved_at"
 	// FieldReason holds the string denoting the reason field in the database.
 	FieldReason = "reason"
 	// FieldCommandID holds the string denoting the command_id field in the database.
@@ -75,6 +77,7 @@ var Columns = []string{
 	FieldSourceAssetID,
 	FieldRole,
 	FieldState,
+	FieldApprovedAt,
 	FieldReason,
 	FieldCommandID,
 	FieldLiftCommandID,
@@ -134,14 +137,17 @@ type State string
 
 // State values.
 const (
-	StatePending  State = "pending"
-	StateActive   State = "active"
-	StateExpired  State = "expired"
-	StateExecuted State = "executed"
-	StateLifted   State = "lifted"
-	StateHeld     State = "held"
-	StateSkipped  State = "skipped"
-	StateFailed   State = "failed"
+	StatePending         State = "pending"
+	StateActive          State = "active"
+	StateExpired         State = "expired"
+	StateExecuted        State = "executed"
+	StateLifted          State = "lifted"
+	StateHeld            State = "held"
+	StateSkipped         State = "skipped"
+	StateFailed          State = "failed"
+	StateProposed        State = "proposed"
+	StateRejected        State = "rejected"
+	StateProposalExpired State = "proposal_expired"
 )
 
 func (s State) String() string {
@@ -151,7 +157,7 @@ func (s State) String() string {
 // StateValidator is a validator for the "state" field enum values. It is called by the builders before save.
 func StateValidator(s State) error {
 	switch s {
-	case StatePending, StateActive, StateExpired, StateExecuted, StateLifted, StateHeld, StateSkipped, StateFailed:
+	case StatePending, StateActive, StateExpired, StateExecuted, StateLifted, StateHeld, StateSkipped, StateFailed, StateProposed, StateRejected, StateProposalExpired:
 		return nil
 	default:
 		return fmt.Errorf("containment: invalid enum value for state field: %q", s)
@@ -229,6 +235,11 @@ func ByRole(opts ...sql.OrderTermOption) OrderOption {
 // ByState orders the results by the state field.
 func ByState(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldState, opts...).ToFunc()
+}
+
+// ByApprovedAt orders the results by the approved_at field.
+func ByApprovedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldApprovedAt, opts...).ToFunc()
 }
 
 // ByReason orders the results by the reason field.

@@ -427,7 +427,8 @@ var (
 		{Name: "incident_id", Type: field.TypeUUID, Nullable: true},
 		{Name: "source_asset_id", Type: field.TypeUUID, Nullable: true},
 		{Name: "role", Type: field.TypeEnum, Enums: []string{"source", "victim", "host"}},
-		{Name: "state", Type: field.TypeEnum, Enums: []string{"pending", "active", "expired", "executed", "lifted", "held", "skipped", "failed"}},
+		{Name: "state", Type: field.TypeEnum, Enums: []string{"pending", "active", "expired", "executed", "lifted", "held", "skipped", "failed", "proposed", "rejected", "proposal_expired"}},
+		{Name: "approved_at", Type: field.TypeTime, Nullable: true},
 		{Name: "reason", Type: field.TypeString, Size: 2147483647},
 		{Name: "command_id", Type: field.TypeUUID, Nullable: true},
 		{Name: "lift_command_id", Type: field.TypeUUID, Nullable: true},
@@ -450,7 +451,7 @@ var (
 			{
 				Name:    "containment_state_expires_at",
 				Unique:  false,
-				Columns: []*schema.Column{ContainmentsColumns[13], ContainmentsColumns[17]},
+				Columns: []*schema.Column{ContainmentsColumns[13], ContainmentsColumns[18]},
 			},
 			{
 				Name:    "containment_alert_id",

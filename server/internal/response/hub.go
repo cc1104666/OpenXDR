@@ -40,9 +40,10 @@ var errConnGone = errors.New("agent 指令连接已失效")
 var ErrReceiptRejected = errors.New("指令不存在或不属于当前 agent")
 
 type Hub struct {
-	DB      *ent.Client
-	Enabled bool
-	Router  Router
+	DB                 *ent.Client
+	Enabled            bool
+	Router             Router
+	ManagementNetworks ManagementNetworks
 	// Signer 指令签名私钥。NewHub 启用时先放一把进程内临时密钥，只够单进程测试；
 	// main 一律换成 COMMAND_SIGNING_KEY_FILE 里的持久密钥，多节点必须是同一把
 	Signer ed25519.PrivateKey
@@ -161,6 +162,15 @@ func (h *Hub) issue(ctx context.Context, req Request) (*ent.Command, error) {
 	if a.AgentID == nil {
 		return nil, fmt.Errorf("该资产没有 agent，无法下发指令")
 	}
+	if req.CheckGroup && ((a.GroupID == nil) != (req.ExpectedGroupID == nil) || (a.GroupID != nil && *a.GroupID != *req.ExpectedGroupID)) {
+		return nil, errors.New("资产分组已变更，请重新核对处置")
+	}
+	if req.Kind == "block_network" {
+		req.Target, err = h.NormalizeBlockTarget(req.Target, req.AllowEndpoints)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	cmdID := req.CommandID
 	if req.automatic {
@@ -242,13 +252,15 @@ type Request struct {
 	automatic bool
 	// CommandID 内部调用方（如 containment）预留的确定性指令 ID；非零时以该 ID 幂等建单，
 	// 若库里已有同 ID 且完整动作身份一致的指令则直接返回已有记录，绝不重复签名或重复投递。
-	CommandID   uuid.UUID `json:"-"`
-	AssetID     uuid.UUID
-	Kind        string
-	IncidentID  *uuid.UUID
-	ProcessGUID *uuid.UUID
-	PID         uint32
-	IssuedBy    string
+	CommandID       uuid.UUID `json:"-"`
+	AssetID         uuid.UUID
+	CheckGroup      bool
+	ExpectedGroupID *uuid.UUID
+	Kind            string
+	IncidentID      *uuid.UUID
+	ProcessGUID     *uuid.UUID
+	PID             uint32
+	IssuedBy        string
 	// 隔离时必须放行的地址，务必包含 server 自身，否则解除隔离的指令再也送不进去
 	AllowEndpoints []string
 	// exec 用：命令行与超时（0 交给 agent 默认值）

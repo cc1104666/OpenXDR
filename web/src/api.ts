@@ -1743,7 +1743,7 @@ export interface TriageRun {
 export const fetchTriageRuns = (id: string, page: number) => get<{ items: TriageRun[]; more: boolean }>(`/api/incidents/${id}/triage-runs?page=${page}`)
 
 // 自主响应：处置决定（执行了的封锁、隔离是租约），见 docs/autonomous-response-design.md
-export type ContainmentState = 'pending' | 'active' | 'expired' | 'executed' | 'lifted' | 'held' | 'skipped' | 'failed'
+export type ContainmentState = 'pending' | 'active' | 'expired' | 'executed' | 'lifted' | 'held' | 'skipped' | 'failed' | 'proposed' | 'rejected' | 'proposal_expired'
 export interface Containment {
   id: string
   createdAt: string
@@ -1759,6 +1759,8 @@ export interface Containment {
   sourceHostname?: string
   role: 'source' | 'victim' | 'host'
   state: ContainmentState
+  reviewable: boolean
+  reviewDeadline?: string
   reason: string
   commandId: string | null
   commandStatus?: string
@@ -1784,3 +1786,4 @@ export const fetchContainments = (page: number, pageSize: number, state: string)
   get<{ items: Containment[]; total: number }>(`/api/containments?page=${page}&pageSize=${pageSize}${state ? `&state=${state}` : ''}`)
 export const fetchContainmentStatus = () => get<ContainmentStatus>('/api/containments/status')
 export const liftContainment = (id: string, reason: string) => send('POST', `/api/containments/${id}/lift`, { reason })
+export const reviewContainment = (id: string, approve: boolean) => send('POST', `/api/containments/${id}/review`, { approve })
