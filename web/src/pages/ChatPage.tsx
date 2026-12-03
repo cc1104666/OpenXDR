@@ -270,7 +270,7 @@ function ChatWorkspace({ prompt, setPrompt, filter, setFilter }: {
   }, [messages.data, pending, inline.length])
 
   const canChat = group?.role === 'admin' || group?.role === 'analyst'
-  const canSend = !!session && canChat && session.initiator === me.username && session.status === 'idle' && !busy
+  const canSend = !!session && canChat && session.initiator === me.username && session.kind === 'chat' && (session.status === 'idle' || session.status === 'failed') && !busy
   // 停止：发起人或组管理员；只是写停止请求，后台几秒内收手
   const canStop = !!session && isRunning && (session.initiator === me.username || group?.role === 'admin')
 

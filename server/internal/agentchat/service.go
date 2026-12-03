@@ -168,6 +168,10 @@ func (s *Service) Cancel(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
+func Resumable(session *ent.AgentSession) bool {
+	return session.Kind == "chat" && (session.Status == "idle" || session.Status == "failed")
+}
+
 // claim 校验发起人，把会话从 idle 切到 running，并给没起标题的会话用第一句提问当标题。
 func (s *Service) claim(ctx context.Context, id uuid.UUID, u *ent.User, prompt string) (*ent.AgentSession, error) {
 	session, err := s.allowed(ctx, id, u)
@@ -177,13 +181,13 @@ func (s *Service) claim(ctx context.Context, id uuid.UUID, u *ent.User, prompt s
 	if err := s.checkBudget(ctx, session.GroupID); err != nil {
 		return nil, err
 	}
-	n, err := s.DB.AgentSession.Update().Where(agentsession.IDEQ(id), agentsession.StatusEQ("idle")).SetStatus("running").
+	n, err := s.DB.AgentSession.Update().Where(agentsession.IDEQ(id), agentsession.KindEQ("chat"), agentsession.StatusIn("idle", "failed")).SetStatus("running").
 		SetRunExpiresAt(time.Now().Add(s.timeout() + time.Minute)).ClearError().ClearFinishedAt().ClearCancelRequestedAt().Save(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if n != 1 {
-		return nil, errors.New("会话正在运行或已失败，请新建会话")
+		return nil, errors.New("会话正在运行，或不是可以继续的对话")
 	}
 	if session.Title == nil || *session.Title == "" {
 		title := []rune(strings.TrimSpace(prompt))
@@ -341,26 +345,47 @@ func (s *Service) closeDangling(ctx context.Context, id uuid.UUID, seq *int) err
 // history 按 seq 取出会话已入库的全部消息，返回最后一条的 seq 供续写编号。
 // 发给模型的是折叠后的历史（见 compact.go），大小上限也按折叠后算，长会话不必早早新建
 func (s *Service) history(ctx context.Context, id uuid.UUID) ([]json.RawMessage, int, error) {
-	history, err := s.DB.SessionMessage.Query().Where(sessionmessage.SessionIDEQ(id)).Order(ent.Asc(sessionmessage.FieldSeq)).Limit(1001).All(ctx)
+	history, err := s.DB.SessionMessage.Query().Where(sessionmessage.SessionIDEQ(id)).Order(ent.Desc(sessionmessage.FieldSeq)).Limit(1001).All(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
+	var seq int
+	if len(history) > 0 {
+		seq = history[0].Seq
+	}
 	if len(history) > 1000 {
-		return nil, 0, errors.New("会话历史过长，请新建会话")
+		history = history[:1000]
 	}
 	messages := make([]json.RawMessage, len(history))
-	seq := 0
 	for i, m := range history {
-		messages[i] = m.Content
-		seq = m.Seq
+		messages[len(history)-1-i] = m.Content
+	}
+	messages, err = repair(messages)
+	if err != nil {
+		return nil, 0, fmt.Errorf("会话历史损坏: %w", err)
 	}
 	messages = fold(messages, s.FoldAbove)
 	size := 0
 	for _, m := range messages {
 		size += len(m)
 	}
-	if size > 2*1024*1024 {
-		return nil, 0, errors.New("会话历史超过 2 MiB，请新建会话")
+	for size > 2*1024*1024 && len(messages) > 0 {
+		// 按用户轮次裁剪，保持工具调用与结果完整；原始记录留在数据库。
+		next := 1
+		for next < len(messages) {
+			var m historyMessage
+			if json.Unmarshal(messages[next], &m) == nil && m.Role == "user" {
+				break
+			}
+			next++
+		}
+		if next == len(messages) {
+			return nil, 0, errors.New("最近一轮会话历史超过 2 MiB")
+		}
+		for _, m := range messages[:next] {
+			size -= len(m)
+		}
+		messages = messages[next:]
 	}
 	return messages, seq, nil
 }

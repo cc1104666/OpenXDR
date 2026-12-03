@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { Agent } from '@earendil-works/pi-agent-core';
 import { createModels, createProvider } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { modelFallback } from './model-fallback.mjs';
+import { contextBudget } from './context-budget.mjs';
 
 const textOf = message => (message?.content || [])
   .filter(part => part.type === 'text').map(part => part.text).join('');
@@ -29,9 +29,6 @@ export async function run(request, send, callTool, signal) {
       tools.some(tool => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tool.name) || tool.parameters?.type !== 'object')) {
     throw new Error('工具名称或参数 schema 无效');
   }
-  const sessionHeaders = endpoint.hostname.toLowerCase() === 'opencode.ai'
-    ? { 'x-opencode-session': randomUUID(), 'x-opencode-client': 'pi' }
-    : undefined;
   const models = createModels();
   models.setProvider(createProvider({
     id: 'openxdr', name: 'OpenXDR', baseUrl: endpoint.href,
@@ -41,13 +38,13 @@ export async function run(request, send, callTool, signal) {
       id: request.model, name: request.model, api: 'openai-completions', provider: 'openxdr',
       baseUrl: endpoint.href, reasoning: false, input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 128000, maxTokens,
+      contextWindow: 0, maxTokens,
       compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
-      ...(sessionHeaders ? { headers: sessionHeaders } : {}),
     }],
   }));
   let turns = 0;
   const routing = modelFallback(request);
+  const budget = contextBudget({ contextWindow: 128000, maxTokens, systemPrompt: request.system_prompt, tools });
   let limited = false;
   const agent = new Agent({
     initialState: {
@@ -65,8 +62,8 @@ export async function run(request, send, callTool, signal) {
     },
     toolExecution: 'sequential',
     // GLM 的本地兼容端点不会从 SDK thinkingLevel 推断模板开关。
-    streamFn: (model, context, options) => models.streamSimple(model, context, {
-      ...options, maxTokens, fetch: routing.fetch,
+    streamFn: (model, context, options) => models.streamSimple(model, { ...context, messages: budget.fit(context.messages) }, {
+      ...options, maxTokens: budget.maxTokens(), fetch: routing.fetch,
       ...(/(^|\/)glm[-_.]/i.test(request.model) ? {
         samplingParams: { ...options?.samplingParams, chat_template_kwargs: { enable_thinking: false } },
       } : {}),
@@ -77,7 +74,7 @@ export async function run(request, send, callTool, signal) {
       return limited;
     },
   });
-  agent.subscribe(event => { routing.annotate(event); send({ type: 'event', event }); });
+  agent.subscribe(event => { if (event.type === 'message_end') budget.observe(event.message); routing.annotate(event); send({ type: 'event', event }); });
   const abort = () => agent.abort();
   signal?.throwIfAborted();
   signal?.addEventListener('abort', abort, { once: true });

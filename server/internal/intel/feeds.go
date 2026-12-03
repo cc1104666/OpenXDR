@@ -63,12 +63,13 @@ var Catalog = []Feed{
 const (
 	feedSettingsKey = "intel_feeds"
 	feedStatusKey   = "intel_feed_status"
-	// 单个源的下载与条目上限：超限拒绝本次更新，保留原有情报。
+	// 单个源的下载与条目上限：ThreatFox 完整导出可能超过旧的 10 万条阈值。
+	// 保留硬上限，超限拒绝本次更新并保留原有情报。
 	maxFeedBytes   = 50 << 20
-	maxFeedEntries = 100_000
+	maxFeedEntries = 250_000
 )
 
-var errFeedEntryLimit = errors.New("情报源超过 10 万条上限")
+var errFeedEntryLimit = errors.New("情报源超过 25 万条上限")
 
 // FeedSettings 控制台保存的开关。从没保存过时内置源全部开启——没有情报等于没开碰撞。
 type FeedSettings struct {
@@ -424,28 +425,20 @@ func parseHostsFile(r io.Reader) ([]Entry, error) {
 // parseThreatFox ThreatFox CSV 导出。URL 只取主机为 IP 的：挂在公共平台上的恶意 URL
 // 若按主机名入库，访问正常的 GitHub、Google 也会报警。
 func parseThreatFox(r io.Reader) ([]Entry, error) {
-	var body strings.Builder
-	err := lines(r, func(line string) error {
-		body.WriteString(line + "\n")
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	rd := csv.NewReader(strings.NewReader(body.String()))
-	rd.TrimLeadingSpace = true
-	rd.FieldsPerRecord = -1
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	var out feedEntries
-	for {
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		rd := csv.NewReader(strings.NewReader(line))
+		rd.TrimLeadingSpace = true
+		rd.FieldsPerRecord = -1
 		rec, err := rd.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
+		if err != nil || len(rec) < 8 {
 			return nil, errors.New("ThreatFox CSV 格式损坏")
-		}
-		if len(rec) < 8 {
-			return nil, errors.New("ThreatFox CSV 字段不足")
 		}
 		value, typ, malware := rec[2], rec[3], rec[7]
 		var e Entry
@@ -471,6 +464,9 @@ func parseThreatFox(r io.Reader) ([]Entry, error) {
 				return nil, err
 			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
 	return out.entries, nil
 }

@@ -7,6 +7,12 @@ import { LoadError } from './LoadError'
 import { useI18n, type MsgKey } from '../i18n'
 import { CommandStatusTag, commandKind, fmtTime, errText } from './format'
 
+export interface SourceIPCandidate {
+  ip: string
+  evidence: string
+  count: number
+}
+
 // 带目标的处置：正反成对，目标的写法与说明跟着动作走
 const TARGETED: { kind: string; placeholder: MsgKey; hint: MsgKey }[] = [
   { kind: 'block_network', placeholder: 'targetNetwork', hint: 'actionNetworkHint' },
@@ -18,7 +24,7 @@ const TARGETED: { kind: string; placeholder: MsgKey; hint: MsgKey }[] = [
 ]
 
 // 响应处置：每个动作都在主机上真实生效，下发前必须二次确认，避免手滑隔离生产主机
-export function ResponsePanel({ incidentId, assetId, canAct }: { incidentId: string; assetId: string | null; canAct: boolean }) {
+export function ResponsePanel({ incidentId, assetId, canAct, sourceIPs = [] }: { incidentId: string; assetId: string | null; canAct: boolean; sourceIPs?: SourceIPCandidate[] }) {
   const { t } = useI18n()
   const { modal, message } = App.useApp()
   const client = useQueryClient()
@@ -71,6 +77,22 @@ export function ResponsePanel({ incidentId, assetId, canAct }: { incidentId: str
                       options={TARGETED.map(x => ({ value: x.kind, label: commandKind(x.kind, t) }))} />
                     {picked && (
                       <>
+                        {picked.kind === 'block_network' && sourceIPs.length > 0 && (
+                          <>
+                            <Typography.Text strong>{t('responseSourceCandidates')}</Typography.Text>
+                            <Select
+                              aria-label={t('responseSourceCandidates')}
+                              style={{ width: '100%' }}
+                              placeholder={t('responsePickSourceIP')}
+                              options={sourceIPs.map(candidate => ({
+                                value: candidate.ip,
+                                label: `${candidate.ip} · ${candidate.evidence}${candidate.count > 1 ? ` · ${t('responseEvidenceCount', { n: candidate.count })}` : ''}`,
+                              }))}
+                              onChange={ip => setTarget(ip)}
+                            />
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>{t('responseSourceCandidateHint')}</Typography.Text>
+                          </>
+                        )}
                         <Input aria-label={t(picked.placeholder)} placeholder={t(picked.placeholder)} value={target} maxLength={512}
                           onChange={e => setTarget(e.target.value)} onPressEnter={() => target.trim() && issue(picked.kind, target.trim())} />
                         <Typography.Text type="secondary" style={{ fontSize: 12 }}>{t(picked.hint)}</Typography.Text>
