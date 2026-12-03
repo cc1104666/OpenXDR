@@ -220,7 +220,8 @@ func mapDeceptionManagement(mux *http.ServeMux, db *ent.Client) {
 			http.Error(w, "登记不可用", 409)
 			return
 		}
-		if row.Status != "registered" || row.InstallState == "installing" || decoyLeaseActive(row, time.Now()) || (row.RuntimeInstanceID != nil && row.RuntimeState != "stopped" && row.RuntimeState != "failed") {
+		now := time.Now()
+		if row.Status != "registered" || decoyInstallingActive(row, now) || decoyLeaseActive(row, now) {
 			http.Error(w, "请先停止并确认旧实例退出，再切换引擎修订", 409)
 			return
 		}
@@ -345,8 +346,9 @@ func DeceptionRuntime(db *ent.Client) http.Handler {
 				http.Error(w, "修订不可用", 409)
 				return
 			}
+			operation := r.URL.Path[stringsLastSlash(r.URL.Path)+1:]
 			rel, err := tx.DecoyEngineRelease.Get(ctx, rev.ReleaseID)
-			if err != nil || !rel.Enabled {
+			if err != nil || (!rel.Enabled && !(r.Method == http.MethodPost && operation == "lease")) {
 				http.Error(w, "引擎版本已停用", 403)
 				return
 			}
@@ -360,7 +362,6 @@ func DeceptionRuntime(db *ent.Client) http.Handler {
 				writeJSON(w, contract.RuntimeConfig{Manifest: manifest, Revision: rev.ID.String(), Release: releaseSpec(rel), Config: cfg, StopRequested: row.StopRequested})
 				return
 			}
-			operation := r.URL.Path[stringsLastSlash(r.URL.Path)+1:]
 			if operation == "handshake" {
 				var body contract.Handshake
 				if !decodeDeception(w, r, &body) {
@@ -380,7 +381,8 @@ func DeceptionRuntime(db *ent.Client) http.Handler {
 				return
 			}
 			if operation == "lease" {
-				if row.StopRequested {
+				// 已请求停止或引擎版本已停用：只收最终状态，不再续租
+				if row.StopRequested || !rel.Enabled {
 					var state struct {
 						Instance  string `json:"instance"`
 						State     string `json:"state"`
@@ -391,6 +393,10 @@ func DeceptionRuntime(db *ent.Client) http.Handler {
 						return
 					}
 					if state.State != "stopped" && state.State != "failed" {
+						if !rel.Enabled {
+							http.Error(w, "引擎版本已停用", 403)
+							return
+						}
 						http.Error(w, "已请求停止", 409)
 						return
 					}
@@ -446,11 +452,6 @@ func DeceptionRuntime(db *ent.Client) http.Handler {
 					http.Error(w, "读取观察失败", 503)
 					return
 				}
-				if count >= 10000 {
-					http.Error(w, "本登记达到每日结构化观察配额", 429)
-					return
-				}
-				count++
 				kind := contract.FactKinds[fact.Kind]
 				if rel.Engine == "native" {
 					if !contract.ValidEvent(string(row.Kind), fact.Kind) {
@@ -462,21 +463,34 @@ func DeceptionRuntime(db *ent.Client) http.Handler {
 					http.Error(w, "Web 引擎不接受原生事实", 400)
 					return
 				}
-				trigger := ""
-				var related *uuid.UUID
-				if fact.Session != "" {
-					prior, e := tx.DecoyObservation.Query().Where(decoyobservation.DeploymentIDEQ(row.ID), decoyobservation.RevisionIDEQ(rev.ID), decoyobservation.SessionIDEQ(fact.Session), decoyobservation.IncidentIDNotNil()).First(ctx)
-					if e == nil {
-						related = prior.IncidentID
-					} else if !ent.IsNotFound(e) {
-						http.Error(w, "查询会话失败", 503)
+				// 与旧入口同口径：每代标记只记一次使用；同代重复上报（如运行端重启后再次核实）按已收下确认，不让整批失败。
+				generation := decoyTokenHash(row.Marker)
+				if kind == "marker_used" {
+					used, e := tx.DecoyObservation.Query().Where(decoyobservation.DeploymentIDEQ(row.ID), decoyobservation.KindEQ(kind), decoyobservation.GenerationEQ(generation)).Exist(ctx)
+					if e != nil {
+						http.Error(w, "查询标记使用失败", 503)
 						return
 					}
+					if used {
+						accepted = append(accepted, fact.ID)
+						continue
+					}
+				}
+				if count >= 10000 {
+					http.Error(w, "本登记达到每日结构化观察配额", 429)
+					return
+				}
+				count++
+				trigger := ""
+				related, reopened, e := priorDecoyReview(ctx, tx, row.ID, rev.ID, kind, fact.Session)
+				if e != nil {
+					http.Error(w, "查询已有复核单失败", 503)
+					return
 				}
 				if decoy.AutoReview(kind) && related == nil {
-					trigger = rev.ID.String() + ":" + kind + ":" + fact.Session
+					trigger = rev.ID.String() + ":" + kind + ":" + fact.Session + reopened
 				}
-				item, err := tx.DecoyObservation.Create().SetID(id).SetDeploymentID(row.ID).SetRevisionID(rev.ID).SetKind(kind).SetSessionID(fact.Session).SetTriggerKey(trigger).SetPayloadHash(hash).SetOccurredAt(fact.Time).SetDetails(map[string]any{"source_kind": fact.Kind, "stream_epoch": fact.Epoch, "sequence": fact.Sequence, "count": fact.Count}).SetNillableIncidentID(related).Save(ctx)
+				item, err := tx.DecoyObservation.Create().SetID(id).SetDeploymentID(row.ID).SetRevisionID(rev.ID).SetKind(kind).SetGeneration(generation).SetSessionID(fact.Session).SetTriggerKey(trigger).SetPayloadHash(hash).SetOccurredAt(fact.Time).SetDetails(map[string]any{"source_kind": fact.Kind, "stream_epoch": fact.Epoch, "sequence": fact.Sequence, "count": fact.Count}).SetNillableIncidentID(related).Save(ctx)
 				if err != nil {
 					http.Error(w, "保存观察失败", 503)
 					return
@@ -488,7 +502,10 @@ func DeceptionRuntime(db *ent.Client) http.Handler {
 						http.Error(w, "保存复核事件失败", 503)
 						return
 					}
-					_, err = tx.DecoyObservation.Update().Where(decoyobservation.DeploymentIDEQ(row.ID), decoyobservation.RevisionIDEQ(rev.ID), decoyobservation.SessionIDEQ(fact.Session), decoyobservation.IncidentIDIsNil()).SetIncidentID(incidentID).Save(ctx)
+					// 无会话时 openDecoyIncident 已只挂本条，不能按空会话把同修订其他观察都挂上来。
+					if fact.Session != "" {
+						_, err = tx.DecoyObservation.Update().Where(decoyobservation.DeploymentIDEQ(row.ID), decoyobservation.RevisionIDEQ(rev.ID), decoyobservation.SessionIDEQ(fact.Session), decoyobservation.IncidentIDIsNil()).SetIncidentID(incidentID).Save(ctx)
+					}
 					if err == nil {
 						err = audit.Checked(ctx, tx.AuditLog.Create(), "system", audit.RemoteAddr(r), "deception_trigger_review_opened", incidentID.String(), "模拟凭据验证触发；归因未确认")
 					}
@@ -516,4 +533,12 @@ func stringsLastSlash(s string) int {
 		}
 	}
 	return -1
+}
+
+// decoyInstallingActive 安装状态仍处于 3 分钟窗口内视为进行中；超时未回写视为已卡死，不再永久锁死换令牌或切修订。
+func decoyInstallingActive(row *ent.DecoyDeployment, now time.Time) bool {
+	if row.InstallState != "installing" {
+		return false
+	}
+	return row.InstallStartedAt == nil || now.Sub(*row.InstallStartedAt) <= 3*time.Minute
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -37,6 +38,10 @@ type Feed struct {
 	Name     string
 	URL      string
 	Severity int16
+	// Optional 可选源：从没保存过开关时不开启，管理员在控制台打开后才拉取。
+	Optional bool
+	// Attribution 许可要求署名的源，在控制台源旁边显示的说明页。
+	Attribution string
 	// 带密钥的下载地址仅在请求时拼接，接口仍返回公开说明页。
 	authURL  string
 	authFile string
@@ -52,26 +57,29 @@ type Entry struct {
 var Catalog = []Feed{
 	{ID: "feodo", Name: "abuse.ch Feodo Tracker：僵尸网络 C2 服务器 IP",
 		URL: "https://feodotracker.abuse.ch/downloads/ipblocklist.txt", Severity: 5, parse: parseList},
-	{ID: "threatfox", Name: "abuse.ch ThreatFox：近期恶意软件 IOC（IP、域名、哈希）",
+	{ID: "threatfox", Name: "abuse.ch ThreatFox：近 14 天恶意软件 IOC（IP、域名、哈希）",
 		URL: "https://threatfox.abuse.ch/export/", Severity: 4, authURL: "https://threatfox-api.abuse.ch/v2/files/exports/", authFile: "full.csv.zip", parse: parseThreatFoxZIP},
 	{ID: "urlhaus", Name: "abuse.ch URLhaus：恶意软件分发域名",
 		URL: "https://urlhaus.abuse.ch/api/", Severity: 4, authURL: "https://urlhaus-api.abuse.ch/v2/files/exports/", authFile: "hostfile.txt", parse: parseHostsFile},
 	{ID: "et-compromised", Name: "Emerging Threats：已知失陷主机 IP",
 		URL: "https://rules.emergingthreats.net/blockrules/compromised-ips.txt", Severity: 3, parse: parseList},
+	// 以 SSH 等口令猜解为主：开放公网端口的主机会持续命中互联网背景噪声，所以默认关闭。
+	{ID: "netapi", Name: "NetAPI：近 48 小时攻击蜜罐传感器的 IP",
+		URL: "https://netapi.com/api2/netapi-compromised-ips.txt", Severity: 3, Optional: true,
+		Attribution: "https://netapi.com/compromised-ips/", parse: parseList},
 }
 
 const (
 	feedSettingsKey = "intel_feeds"
 	feedStatusKey   = "intel_feed_status"
-	// 单个源的下载与条目上限：ThreatFox 完整导出可能超过旧的 10 万条阈值。
-	// 保留硬上限，超限拒绝本次更新并保留原有情报。
+	// 单个源的下载与条目上限：超限拒绝本次更新，保留原有情报。
 	maxFeedBytes   = 50 << 20
-	maxFeedEntries = 250_000
+	maxFeedEntries = 100_000
 )
 
-var errFeedEntryLimit = errors.New("情报源超过 25 万条上限")
+var errFeedEntryLimit = errors.New("情报源超过 10 万条上限")
 
-// FeedSettings 控制台保存的开关。从没保存过时内置源全部开启——没有情报等于没开碰撞。
+// FeedSettings 控制台保存的开关。从没保存过时开启除可选源外的全部内置源——没有情报等于没开碰撞。
 type FeedSettings struct {
 	Enabled []string `json:"enabled"`
 }
@@ -115,15 +123,23 @@ func (f *Feeds) Settings(ctx context.Context) (FeedSettings, error) {
 	var s FeedSettings
 	err := f.getSetting(ctx, feedSettingsKey, &s)
 	if ent.IsNotFound(err) {
-		for _, feed := range Catalog {
-			s.Enabled = append(s.Enabled, feed.ID)
-		}
-		return s, nil
+		return defaultSettings(), nil
 	}
 	if err != nil {
 		return s, err
 	}
 	return s, s.validate()
+}
+
+// defaultSettings 从没保存过开关时的配置：可选源不在其中。
+func defaultSettings() FeedSettings {
+	s := FeedSettings{Enabled: []string{}}
+	for _, feed := range Catalog {
+		if !feed.Optional {
+			s.Enabled = append(s.Enabled, feed.ID)
+		}
+	}
+	return s
 }
 
 // SaveSettings 保存开关，只认内置源 ID。
@@ -272,7 +288,9 @@ func (f *Feeds) fetch(ctx context.Context, feed Feed) ([]Entry, error) {
 	return entries, nil
 }
 
-// store 一条 SQL 批量写入：已有的订阅条目刷新有效期，手工情报不碰。
+// store 一条 SQL 批量写入：已有的订阅条目刷新有效期，手工情报不碰。同一条目被多个源列出时整条归胜出的源：
+// 本源自己刷新、级别更高、或原条目已过期才覆盖，来源、级别、备注、有效期一起换——低级别源既不能把高级别源的条目降级，
+// 也不能借着刷新把它的高级别和有效期一直续下去（级别达到自主响应门槛就会自动封锁）
 func (f *Feeds) store(ctx context.Context, feed Feed, entries []Entry, expires time.Time) error {
 	ids, kinds, values, notes := make([]string, len(entries)), make([]string, len(entries)), make([]string, len(entries)), make([]string, len(entries))
 	for i, e := range entries {
@@ -284,7 +302,8 @@ SELECT i, now(), k, v, $5, $6, NULLIF(n, ''), $7, 0
 FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[]) AS t(i, k, v, n)
 ON CONFLICT (kind, value) DO UPDATE
 SET source = EXCLUDED.source, severity = EXCLUDED.severity, note = EXCLUDED.note, expires_at = EXCLUDED.expires_at
-WHERE intels.source LIKE 'feed:%'`,
+WHERE intels.source LIKE 'feed:%'
+  AND (intels.source = EXCLUDED.source OR EXCLUDED.severity > intels.severity OR intels.expires_at < now())`,
 		ids, kinds, values, notes, "feed:"+feed.ID, feed.Severity, expires)
 	return err
 }
@@ -422,51 +441,93 @@ func parseHostsFile(r io.Reader) ([]Entry, error) {
 	return out.entries, nil
 }
 
+// ThreatFox 认证导出只有半年全量，远超条目上限；只取导出里最新一条往前 14 天内首次出现的，
+// 以导出自身而非本机时钟为基准，同一份数据结果可复现。
+const threatFoxWindow = 14 * 24 * time.Hour
+
+type threatFoxRow struct {
+	seen                time.Time
+	value, typ, malware string
+}
+
 // parseThreatFox ThreatFox CSV 导出。URL 只取主机为 IP 的：挂在公共平台上的恶意 URL
 // 若按主机名入库，访问正常的 GitHub、Google 也会报警。
 func parseThreatFox(r io.Reader) ([]Entry, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64<<10), 1<<20)
-	var out feedEntries
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		rd := csv.NewReader(strings.NewReader(line))
-		rd.TrimLeadingSpace = true
-		rd.FieldsPerRecord = -1
-		rec, err := rd.Read()
-		if err != nil || len(rec) < 8 {
-			return nil, errors.New("ThreatFox CSV 格式损坏")
-		}
-		value, typ, malware := rec[2], rec[3], rec[7]
-		var e Entry
-		var ok bool
-		switch {
-		case typ == "ip:port":
-			host, _, _ := strings.Cut(value, ":")
-			e, ok = normalize("ip", host)
-		case typ == "domain":
-			e, ok = normalize("domain", value)
-		case strings.HasSuffix(typ, "_hash"):
-			e, ok = normalize("hash", value)
-		case typ == "url":
-			if u, err := url.Parse(value); err == nil {
-				e, ok = normalize("ip", u.Hostname())
-			}
-		}
-		if ok {
-			if malware != "" && malware != "None" {
-				e.Note = "ThreatFox：" + malware
-			}
-			if err := out.add(e); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if err := scanner.Err(); err != nil {
+	rows, err := readThreatFox(r)
+	if err != nil {
 		return nil, err
 	}
+	var newest time.Time
+	for _, row := range rows {
+		if row.seen.After(newest) {
+			newest = row.seen
+		}
+	}
+	cutoff := newest.Add(-threatFoxWindow)
+	var out feedEntries
+	for _, row := range rows {
+		e, ok := threatFoxEntry(row.value, row.typ)
+		if !ok || row.seen.Before(cutoff) {
+			continue
+		}
+		if row.malware != "" && row.malware != "None" {
+			e.Note = "ThreatFox：" + row.malware
+		}
+		if err := out.add(e); err != nil {
+			return nil, err
+		}
+	}
 	return out.entries, nil
+}
+
+func readThreatFox(r io.Reader) ([]threatFoxRow, error) {
+	var body strings.Builder
+	err := lines(r, func(line string) error {
+		body.WriteString(line + "\n")
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	rd := csv.NewReader(strings.NewReader(body.String()))
+	rd.TrimLeadingSpace = true
+	rd.FieldsPerRecord = -1
+	var rows []threatFoxRow
+	for {
+		rec, err := rd.Read()
+		if err == io.EOF {
+			return rows, nil
+		}
+		if err != nil {
+			return nil, errors.New("ThreatFox CSV 格式损坏")
+		}
+		if len(rec) < 8 {
+			return nil, errors.New("ThreatFox CSV 字段不足")
+		}
+		seen, err := time.Parse(time.DateTime, rec[0])
+		if err != nil {
+			return nil, errors.New("ThreatFox CSV 首次出现时间格式错误")
+		}
+		rows = append(rows, threatFoxRow{seen: seen, value: rec[2], typ: rec[3], malware: rec[7]})
+	}
+}
+
+func threatFoxEntry(value, typ string) (Entry, bool) {
+	switch {
+	case typ == "ip:port":
+		host, _, err := net.SplitHostPort(value)
+		if err != nil {
+			host, _, _ = strings.Cut(value, ":")
+		}
+		return normalize("ip", host)
+	case typ == "domain":
+		return normalize("domain", value)
+	case strings.HasSuffix(typ, "_hash"):
+		return normalize("hash", value)
+	case typ == "url":
+		if u, err := url.Parse(value); err == nil {
+			return normalize("ip", u.Hostname())
+		}
+	}
+	return Entry{}, false
 }

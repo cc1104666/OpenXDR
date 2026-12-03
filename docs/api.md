@@ -16,8 +16,8 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/incidents?status=&assetId=&limit=&offset=` | incident 列表（按创建时间倒序），含派生严重度、告警数与 `groupId`（第一条有资产的告警所在资产的组，无则 null）；`status` 另支持 `unresolved`（= open + triaged）与 `review`（需人工复核：未结案，且 AI 未判良性或最高告警级别 ≥ 4，与 Webhook 推送同一口径）；`limit` 默认 50、范围 1..500，`offset` 默认 0；响应头 `X-Total-Count` 为分页前的匹配总数；`assetId` 筛涉及该主机的事件 |
-| GET | `/api/incidents/{id}` | 详情：实体图、告警明细（含原始事件）、AI verdict、`groupId` |
+| GET | `/api/incidents?status=&assetId=&limit=&offset=` | incident 列表（按创建时间倒序），含派生严重度、告警数、`resolutionSource`（结案来源：`attempt_verified` / `ops_session` / `asset_retired` / `suppression` / `ai_review` / `ai_proposal` / `ai_verdict` / `janitor` / `external_integration`，独立人工复核为空）与 `groupId`（第一条有资产的告警所在资产的组，无则 null）；`status` 另支持 `unresolved`（= open + triaged）与 `review`（需人工复核：未结案，且 AI 未判良性或最高告警级别 ≥ 4，与 Webhook 推送同一口径）；`limit` 默认 50、范围 1..500，`offset` 默认 0；响应头 `X-Total-Count` 为分页前的匹配总数；`assetId` 筛涉及该主机的事件 |
+| GET | `/api/incidents/{id}` | 详情：实体图、告警明细（含原始事件）、AI verdict、`resolutionSource`、`groupId` |
 | POST | `/api/incidents/{id}/status` | `{"status":"open\|closed\|false_positive","note":"…"}`；closed 为属实已处置、false_positive 为误报或良性，两者必须写 `note`（1–2000 字），记录结案人与时间并作为案例喂回研判；改回 open 清掉结案信息 |
 | GET | `/api/incidents/groups?status=review\|unresolved` | 按规则归并（只是视图，不改 incident）：未结案事件按「主告警的规则 + 主机」分组，主告警取事件里级别最高的告警（同级取最早）；情报命中的规则 ID 形如 `intel:ip:1.2.3.4`，同一目标自然归一组。每组含 `ruleId`、`ruleTitle`、`assetId`、`hostname`、`count`、`severity`、`firstAt` / `lastAt`（事件创建时间）、`verdicts`（`benign` / `suspicious` / `malicious` / `none` 各几个）与组内事件 `incidents`（同列表项）；按事件数、最近时间倒序。`status` 默认 `review`，只接受 `review` / `unresolved`；最多扫最近 2000 个事件，超出时 `X-Truncated: 1`，`X-Total-Count` 为匹配总数 |
 | POST | `/api/incidents/batch-status` | 批量结案 `{"ids":[…],"status":"closed\|false_positive","note":"…","confirmMalicious":false}`：一次 1–200 个，口径与单个结案一致（理由规则、结案人与时间、作为人工案例回喂研判），一个事务内全部成功或全部不动，逐条写 `incident_status` 审计。任一事件不存在（404）、不在调用者有 analyst 权限的组内（403）、已被结案（409）或需写理由却没写（400）都整批拒绝；含 AI 判恶意的事件按 `false_positive` 结案必须 `confirmMalicious: true`，否则 409。说明原样等于这批里某个事件的 AI 结案建议时，整批记为 `resolution_source=ai_proposal`。返回 `{"resolved":n}` |
@@ -25,6 +25,7 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 | POST | `/api/findings/{id}/status` | `{"status":"open\|resolved\|ignored","note":"…"}`，需组内 analyst；resolved / ignored 必须写原因，忽略原因会交给巡检 AI，之后不再登记，写审计 `finding_status`；组管理员发起的 Pi 对话里 AI 可按用户明确要求代为忽略，口径相同（见 `docs/pi-backend.md`「运维待办」） |
 | GET | `/api/incidents/{id}/report` | 事件报告（Markdown 附件下载）：判定、攻击链、涉及实体、告警时间线、处置记录、处置建议 |
 | DELETE | `/api/incidents/{id}/closure-proposal` | analyst（可见范围内）；撤下 AI 结案建议，204，写审计 `incident_proposal_dismissed` |
+| GET | `/api/ingestion/syslog` | 当前节点 Syslog 监听、收包与入队计数（仅全局 admin，不返回日志内容） |
 | GET | `/api/events` | 原始事件检索，参数见下 |
 | GET | `/api/events/{id}/related` | 与这条日志有确定关联的日志，按关联方式分组：ancestor 父进程链 / process 同一进程 / child 子进程 / connection 同一连接 / peer 别的主机连同一远端 / nearby 同主机前后两分钟；只取调用者可见的资产 |
 | POST | `/api/events/{id}/explain?lang=&refresh=` | 问 AI（analyst）：发起后台解读并立即返回任务 `{id,status,result,error}`。模型读这条日志与上面的候选，`result` 含判定（benign / suspicious / malicious / unknown）、结论、依据、下一步，以及从候选里挑出的相关日志。已有在跑的或已有结果时直接返回它，`refresh=1` 才重新解读；未配置研判与标注模型时 503 |
@@ -32,6 +33,10 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 | GET | `/api/stats` | 概览：24h 降噪漏斗、告警趋势、按级别的告警分布（`alertsBySeverity`）、Top 规则、资产在线率；`reviewIncidents` 为需人工复核的事件数（口径同 `status=review`） |
 | GET | `/api/rules` | 引擎当前加载的规则（热重载后即时反映），含数据源覆盖标记与 ATT&CK 标签 |
 | POST | `/api/rules/{id}/backtest?hours=` | viewer；在近期事件上回测单条基础规则（`hours` 默认 24，范围 1–168，最多扫 5000 条）；返回命中数、主机分布与样例。跨事件时序规则返回 400 |
+| GET | `/api/custom-rules` | 控制台自定义 Sigma 规则（含原文、启停、修改人；`error` 为本节点加载失败原因） |
+| POST | `/api/custom-rules` | 全局 admin；`{content, enabled}` 新建。原文须能编译、显式写 `id`、不是信号规则、不与规则目录重名，否则 400；同 id 已存在 409。本节点立即生效，其他节点下一个 `RULES_RELOAD_SECONDS` 周期生效 |
+| PUT / DELETE | `/api/custom-rules/{id}` | 全局 admin；修改（原文 id 须与路径一致）或删除，记审计 |
+| POST | `/api/custom-rules/check?hours=` | 全局 admin；`{content}` 草稿检查，可加载则按 `/api/rules/{id}/backtest` 同口径回测，不保存、不生效 |
 | GET | `/api/attack` | ATT&CK 覆盖矩阵：按杀伤链顺序的战术列与技术格，含未打标签、无数据源的规则数 |
 | GET | `/api/temporal-gaps?assetId=&from=&to=&limit=` | 该资产的时序检测缺口（`candidate_limit` / `late`），详见 [时序检测](temporal-detection.md#缺口查询接口) |
 | GET | `/api/temporal-rule-snapshots?limit=&alertId=` | 已归档的时序规则版本（**全局 admin / analyst**，角色每次从库里取），按首次使用时间倒序：`{items:[{revision,createdAt,format,baseRuleCount,temporalRules}],truncated}`；`limit` 默认 20、范围 1..100。带 `alertId` 时只返回该告警命中时的版本（单事件告警、旧版本告警或调用者看不到的告警返回空列表） |
@@ -40,8 +45,14 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 `GET /api/events` 参数：`from`/`to`（RFC3339，默认近 24h）、`assetId`、
 `classUid`（1001 文件 / 1007 进程 / 3002 认证 / 4001 网络 / 4003 DNS /
 201002 注册表 / 100001 日志）、
-`source`（agent/sensor/syslog）、`q`（对事件里的字段值做不区分大小写的子串匹配，通配符按字面量处理；不匹配字段名，口径见 [事件表分区](event-partitioning.md#关键词检索索引)）、
-`limit`（≤200，默认 100）。响应是对象 `{items, truncated, coverage}`：`items` 为事件行；
+`source`（agent/sensor/syslog/suricata/ntopng/nprobe）、`q`（对事件里的字段值做不区分大小写的子串匹配，通配符按字面量处理；不匹配字段名，口径见 [事件表分区](event-partitioning.md#关键词检索索引)）、
+`username`（用户名精确匹配）、`srcIp` / `dstIp` / `srcPort` / `dstPort`、
+`processName` / `commandLine` / `filePath`（归一化字段文本精确匹配，多个条件为 AND；字段缺失不匹配）、
+`cursor`（上次响应的 `nextCursor`，继续读取更早记录，须保持原起止时间及过滤条件）、
+`limit`（≤200，默认 100）。响应是对象 `{items, truncated, coverage, nextCursor?, from, to}`：`items` 为事件行；
+`from` / `to` 是本次实际查询时间窗，翻页须复用，避免相对时间漂移。结果按 `(ts, id)` 倒序；单页取满且查询覆盖完整时返回 `nextCursor`，否则省略。
+游标边界同时应用于热表和冷归档；范围扫描有缺口时不能继续翻页，应收窄查询条件。
+非法时间、起止时间倒置或非法游标返回 400。控制台支持本地时间起止选择，按 RFC3339 转换后查询。
 `truncated` 表示返回条数达到 `limit`（可能还有更早的，同时带响应头 `X-Truncated: 1`）；
 `coverage` 为 `{hot_searched, cold_searched, scan_complete, reason}`，`reason` 非空即本次没查全——
 `hot_keyword_degraded`（关键词检索超出时限，只覆盖最近数据）、`keyword_not_searched`（关键词不搜冷归档）、
@@ -52,11 +63,14 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| POST | `/api/intel/threatbook/lookup` | 微步公网 IP 分析（analyst/admin），body `{ip}`；成功返回供应商、标签、原始依据、查询时间、缓存到期和缓存命中标记。400 参数错误，429 本地额度耗尽，503 未配置密钥，502 上游/查询失败；不会自动加入 IOC 库 |
 | GET | `/api/intel` | IOC 清单（含命中计数） |
 | POST | `/api/intel` | 单条：`{"kind":"ip\|domain\|hash","value","source","severity","note","expiresInDays"}`，kind 缺省自动识别 |
-| POST | `/api/intel/import` | 批量：`{"text":"一行一条","source","severity","expiresInDays"}`，类型自动识别，重复跳过，`#` 行忽略 |
+| POST | `/api/intel/import` | 批量：`{"text":"一行一条","source","severity","expiresInDays","replace"}`，类型自动识别，`#` 行忽略；同来源重复导入即更新级别与有效期（不产生重复），其他来源已有的值跳过；`replace:true` 撤销该来源下本次没出现的旧条目。返回 `{imported,updated,skipped,revoked}`；来源不能以 `feed:` 开头 |
+| GET | `/api/intel/sources` | 自定义与导入情报按来源分组：`[{source,count}]`（不含订阅） |
 | DELETE | `/api/intel/{id}` | 删除 |
-| GET | `/api/intel/feeds` | 情报订阅：`{feeds:[{id,name,url,severity,enabled,count,hits,syncedAt,attemptedAt,error}], hits:[命中过的订阅情报], intervalHours}`。`syncedAt` 为最近成功、`attemptedAt` 为最近尝试；配置读取失败返回 500。`/api/intel` 列表不含订阅条目 |
+| DELETE | `/api/intel?source=<来源>` | 撤销该来源全部条目（admin，硬删，记审计 `intel_source_deleted`），返回 `{revoked}`；来源为空或以 `feed:` 开头返回 400 |
+| GET | `/api/intel/feeds` | 情报订阅：`{feeds:[{id,name,url,severity,enabled,optional,attribution,count,hits,syncedAt,attemptedAt,error}], hits:[命中过的订阅情报], intervalHours}`。`syncedAt` 为最近成功、`attemptedAt` 为最近尝试；配置读取失败返回 500。`/api/intel` 列表不含订阅条目 |
 | PUT | `/api/intel/feeds` | `{"enabled":["feodo",...]}` 保存开关并立即同步（admin）；必须提供数组，全部关闭用 `{"enabled":[]}`，缺失或 null 返回 400，不修改配置 |
 | POST | `/api/intel/feeds/sync` | 立即同步（admin） |
 
@@ -64,9 +78,10 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/suppressions` | 抑制清单（含压掉次数）；非 admin 只见本组资产的抑制，全局抑制仅 admin 可见 |
+| GET | `/api/suppressions` | 抑制清单（含压掉次数、内置良性链 `builtinKey`/`builtinTitle`）；非 admin 见本组资产的抑制与仓库内置良性链，人工全局抑制仅 admin 可见 |
 | POST | `/api/suppressions` | `{"ruleId","assetId"(空=全局),"reason","expiresInDays"(0=长期)}`；需该资产所在组的 analyst，全局抑制仅 admin，否则 403 |
-| DELETE | `/api/suppressions/{id}` | 撤销，权限同创建（按该抑制的资产判断） |
+| PATCH | `/api/suppressions/{id}` | 全局 admin；`{"enabled":true\|false}` 启停内置良性链（`createdBy="builtin"`），保留累计命中数、重启不丢开关，落审计 `suppression_enabled` / `suppression_disabled` |
+| DELETE | `/api/suppressions/{id}` | 撤销，权限同创建（按该抑制的资产判断）；内置良性链不可删除（400，用 `PATCH` 停用） |
 | POST | `/api/suppressions/{id}/review` | 资产所在组 admin；`{"decision":"approve\|reject","note"}`，处理 AI 提议的抑制草案。仅 `proposed` 且绑定资产的可审批；批准时有效期从批准那一刻重算；已处理返回 409；落审计 `suppression_approved` / `suppression_rejected`。草案平时由 AI 审计员评审（`reviewedBy = ai-reviewer`，审计 `suppression_ai_reviewed`），这里处理仍待批准的 |
 
 ## 已知自动化
@@ -82,6 +97,25 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 | PATCH | `/api/trusted-sources/{id}` | 调整 `{"name","reason","expiresInDays"(1–365，从现在起算),"pinned","enabled"}`，字段可选、至少一个；启用已过期的须同时给有效期；重新启用系统停用的会自动固定；组管理员，落审计（`trusted_source_updated` / `_enabled` / `_revoked`），已删除 409 |
 | DELETE | `/api/trusted-sources/{id}` | 删除（隐藏并停用，记录保留，自动识别的不会再被加回）；组管理员，落审计，重复删除 409 |
 | POST | `/api/trusted-sources/{id}/revoke` | 停用（保留记录，立即生效），同 `PATCH {"enabled":false}`；组管理员，落审计，重复停用 409 |
+| GET | `/api/facts?kind=&assetId=&retired=1` | 自治总控的权威事实（钥匙、通道、资产角色、管理员决定、已授权变更），带编号 `ref`（`F-` 加 UUID 末 8 位）、持有人、`shared`（仅 `key` 事实有效，多人/多机共用钥匙标 `true`）、来源、被引用次数与最近引用；按组裁剪，全局事实所有人可见；默认不含已停用的 |
+| POST | `/api/facts` | 录入 `{"kind","subject","assetId","groupId","holder","shared","content","expiresInDays"(0=长期，最多 3650)}`：`key` 的 subject 为 `SHA256:` 指纹（可选 `shared: true` 标记共享钥匙，不作为运维会话自动结案依据；非 `key` 类型传 `shared: true` 返回 400），`channel` 为地址或 CIDR，`decision` 为主题，`asset_role` / `change` 须给 `assetId`（组随资产）；`holder` 写 `user:<用户名>` 或 `integration:<集成 ID>`，意图登记按它核对。只有平台管理员，落审计 `fact_created` |
+| PATCH | `/api/facts/{id}` | 改 `{"holder","shared","content","expiresInDays"}`（`shared` 仅 `key` 事实可设为 `true`）；平台管理员，落审计 `fact_updated` |
+| POST | `/api/facts/{id}/retire` | 停用（保留记录，引用过它的研判还说得清依据）；平台管理员，落审计 `fact_retired`，重复 409 |
+| GET | `/api/intents?active=1` | 运维意图（编号 `ref` 为 `I-` 加 UUID 末 8 位），带主机名、是否进行中、是否事后补登；只列覆盖到自己可见主机的 |
+| POST | `/api/intents` | 登记 `{"keyFingerprint","sourceAddr","assetIds","category","note","durationMinutes"(≤240),"startedAt"(可选，补登最多 2 小时前)}`。登记人为 `user:<用户名>`，只能为事实库里持有人是自己的钥匙与通道登记（403），须对全部主机有组内 analyst 权限（403），主机 1–20 台、用途在固定目录（deploy / troubleshoot / migrate / inspect / test / maintenance / backup）里（400）。落审计 `intent_registered`，实时推送到通知渠道；`note` 只给人看，不进模型 |
+| POST | `/api/intents/{id}/end` | 提前结束；登记人本人或平台管理员，落审计 `intent_ended`，重复 409 |
+| GET | `/api/ssh-keys?assetId=` | SSH 授权钥匙盘点观测（按可见资产裁剪，可选按单机筛选）：返回 `{keys, hostConfigs}`，含短指纹、完整 SHA256 指纹、账号、文件路径、选项、注释（仅作提示）、最近登录时间与来源、活跃状态（`active` 90 天内有登录 / `idle` 闲置，在用排前面）、认领状态（`claimed` / `unclaimed`、`shared` 共享标记及匹配的 `key` 事实引用）、新出现关联的写入会话与移除提议状态，以及配置了 `AuthorizedKeysCommand` 的主机摘要；组 viewer |
+| POST | `/api/ssh-keys/claim` | 认领钥匙 `{"fingerprint","holder","shared","machine","purpose","groupId","assetId","expiresInDays"(0=长期，最多 3650)}`：确认持有人、是否共享钥匙（`shared`）、所在机器与用途，写入一条权威 `key` 事实并落审计 `fact_created`（同范围已认领返回 409）；只有平台管理员（AI/Pi 无认领工具） |
+| GET | `/api/questions?status=open\|answered` | 总控待答问题（编号 `ref` 为 `Q-` 加 UUID 末 8 位）：类型 `kind`（`owner` / `authorization` / `policy` / `permission`）、主题 `subjectKind` + `subject`（`key` 指纹 / `ip` / `asset` 资产 UUID / `domain` 完整主机名 / `change` `<资产 UUID>/<变更标识>`，存量为裸资产 UUID / `rule` 规矩 UUID / `fact` 到期续期的事实 UUID）与短标签 `subjectLabel`（域名与主机名去掉点号链接化）、域名问题的注册域 `domainGroup`（只用于分组展示）与可选父域范围 `scopes`（共享托管、外带、隧道类域为空）、影响的事件与待办数、被问次数；已答的带结构化 `answer`、写回的 `factRef` / `ruleRef`、作答人与时间。待答按创建时间、已答按作答时间排序，最多 500 条；平台管理员看全部，其他人只看证据涉及自己所在组的 |
+| GET | `/api/questions/{id}` | 问题详情：上面的字段加证据 `evidence`（来源 `ask_controller` / `closure_review` / `standing_rule` / `renewal`、关联的事件 / 待办 / 会话、审计快照或规矩编号、提问方原文 `note`——可能是攻击者可控的钥匙注释或命令行，只在这里返回）、关联事件（标题、状态）与关联待办（主机、标题、状态）；可见范围同上 |
+| POST | `/api/questions/{id}/answer` | 作答，只有平台管理员（403），未知字段 400，已答 409，不提供批量。按类型：归属 `{"choice":"claim","holder","content"(用途)}` 或 `{"choice":"unknown"}`，钥匙写 `key` 事实、地址写 `channel`、主机认领写 `asset_role`、其余（含主机「不认识」）写决定事实；授权 / 权限 `{"choice":"grant"\|"deny","content"(范围),"expiresInDays"(1–365，默认 30)}`，主机与变更的授权写 `change` 事实（算作主机的已授权变更；变更问题的主题带变更标识，只回答同一项变更，内容写明「仅这一项变更」），不授权与其余对象写 `decision` 事实，主题为 `<类型>:<对象类型>:<对象>`，一律带到期；域名问题可带 `"scope"`：省略为仅此主机名（主题 `<类型>:domain:<主机名>`），或 `scopes` 里的某一级父域（主题 `<类型>:domain-tree:<父域>`，覆盖该父域及其全部子域），其他值 400；非域名问题带 `scope` 也 400；续期问题 `{"choice":"grant","expiresInDays"}` 在原到期时间上延长（审计 `fact_renewed`），`deny` 让它按时失效；策略 `{"choice":"rule","ruleId","tier"}`（问的是规矩时只能改这条，档位须在模板允许范围内，审计 `standing_rule_tier_changed`）或 `{"choice":"decision","content"}`。事实组：证据只涉及一个组写到该组，否则全局，资产类随资产。同一事务内写回、标已答、落审计 `question_answered`，并把因本问题阻塞的关联待办解除阻塞、交回平台、立即重新排队；返回 `{factRef?, ruleRef?, requeuedFindings}` |
+| POST | `/api/ssh-keys/{id}/propose-removal` | 为指定钥匙观测生成待批移除提议（写入现有审批队列，批准后按指纹核对移除对应行，从不自动删除；已有待批提议时幂等返回）；组管理员 |
+| GET | `/api/standing-rules/templates` | 常设规矩封闭动作模板列表（含内置 8 条与按主机长期授权模板、允许档位、默认维护窗口/冷却与默认回退说明）；组 viewer |
+| GET | `/api/standing-rules` | 常设规矩列表（编号 `ref` 为 `R-` 加 UUID 末 8 位），带档位（`auto` / `propose` / `human`）、作用范围、维护窗口、冷却、今日与 30 天命中、今日自动执行、最近执行与连续出错自动降级状态；按组裁剪，全局规矩所有人可见 |
+| POST | `/api/standing-rules` | 新建自定义或按主机长期授权规矩 `{"actionTemplate","name","conditionSummary","actionParams","tier","groupId","assetIds","maintenanceWindow","cooldownMinutes","enabled"}`；仅平台管理员，落审计 `standing_rule_created` |
+| PATCH | `/api/standing-rules/{id}` | 修改规矩启停、档位、作用范围、维护窗口、冷却或模板参数；仅平台管理员，切档落审计 `standing_rule_tier_changed`（其余 `standing_rule_updated`），显式切档或重新启用同时清除连续出错降级标记 |
+| DELETE | `/api/standing-rules/{id}` | 删除自定义常设规矩及其执行记录（内置规矩不可删除，400）；仅平台管理员，落审计 `standing_rule_deleted` |
+| GET | `/api/standing-rules/{id}/runs?skipped=` | 单条规矩最近 100 条执行记录（命中摘要、档位、状态、封闭命令、结果与明确回退方式 `rollback`）；按组裁剪，默认不含已跳过的记录（条件未满足或预探针失败暂缓重试） |
 
 `GET /api/events` 的条目与 `GET /api/incidents/{id}` 的告警带 `automation: {id, name, watch}`（来自可信来源时；`watch` 为高危例外）。
 
@@ -94,7 +128,7 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 | POST | `/api/commands/{id}/verifications` | 组 analyst（或全局 admin）；提交人工复核判断，固定 human 来源并留存证据，见 [响应复核](response-verification.md) |
 | GET | `/api/commands/{id}/verifications/{verificationId}` | 同指令可见范围；单条复核的完整留存快照，包括事件原文 |
 | GET | `/api/commands/{id}` | 指令详情，按资产组校验权限，包含完整命令与输出 |
-| POST | `/api/commands` | `{"kind":"kill_process\|isolate_host\|unisolate_host\|exec\|block_network\|unblock_network\|quarantine_file\|restore_file\|disable_account\|enable_account\|isolate_container\|unisolate_container","assetId","incidentId","pid","target"}`（一律真执行，没有演练模式）；封锁、隔离文件、锁定账号、隔离容器必须带 `target`（IP / 网段 / 域名、文件绝对路径、账号名、容器 ID：docker 系 12–64 位十六进制或 LXC VMID），不合法或会封到 server 自己时 400；`exec` 另带 `"cmd"`（必填）与 `"timeoutMs"`（0 = agent 默认 60s），结果回写 `exitCode` / `stdout` / `stderr` / `truncated`（各截断到 64KB） |
+| POST | `/api/commands` | `{"kind":"kill_process\|isolate_host\|unisolate_host\|exec\|block_network\|unblock_network\|quarantine_file\|restore_file\|disable_account\|enable_account\|isolate_container\|unisolate_container\|block_execution\|unblock_execution","assetId","incidentId","pid","target"}`（一律真执行，没有演练模式）；封锁、隔离文件、锁定账号、隔离容器、禁止执行必须带 `target`（IP / 网段 / 域名、文件绝对路径、账号名、容器 ID：docker 系 12–64 位十六进制或 LXC VMID；禁止执行接受与资产系统匹配的 Linux / Windows 文件绝对路径；Linux 需要 execblock 构建与 BPF LSM/IMA 支持，缺少构建特性返回 unsupported，内核加载或哈希失败返回 failed），不合法或会封到 server 自己时 400；`exec` 另带 `"cmd"`（必填）与 `"timeoutMs"`（0 = agent 默认 60s），结果回写 `exitCode` / `stdout` / `stderr` / `truncated`（各截断到 64KB） |
 
 需 server 配置 `RESPONSE_ENABLED=true`；隔离要求 `ISOLATION_ALLOW` 包含 server
 的 gRPC 端点，否则 agent 拒绝执行。
@@ -136,12 +170,18 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/assets` | 资产清单（含 `groupId`，未分组为 null；`agentVersion` 为 agent 自报版本） |
+| GET | `/api/assets` | 资产清单（含 `groupId`，未分组为 null；`agentVersion` 为 agent 自报版本；以及 `osDisplay`、`role`、`criticality`、`location`、`cloudRegion`、`notes`、`ownerContactId`、`ownerContactName`、`ownerContactOrg`，不含负责人邮箱与手机）；默认不含已下线的主机，`?retired=1` 一起列出（带 `retiredAt`、`retiredBy`、`retiredReason`） |
+| POST | `/api/assets/{id}/retire` | 下线主机（组 admin，body `{"reason"}` 必填）：保留记录与历史证据，清掉 agent_id，agent 与探针注册被拒（旧证书也接不回来），不再下发指令，待审批处置作废、生效中的标记解除；全部告警都落在该台或已下线资产上、且无人工接管或锁定的未结案事件自动以 `closed`（`resolvedBy="system"`、`resolutionSource="asset_retired"`）结案并记 `incident_status` 审计（单活循环 `asset-retire-close` 定期兜底）。已经连着的会话在下次重连时被拒 |
+| POST | `/api/assets/{id}/restore` | 取消下线（组 admin）；agent 重新注册拿新的 agent_id，已因下线结案的事件不重开。用接入令牌重新接入同样会取消下线 |
 | GET | `/api/assets/{id}/config` | 该主机的采集配置 |
 | PUT | `/api/assets/{id}/config` | 设置采集配置：`{"fileWatchDirs":[...],"collectFiles":true,"collectAuth":true,"collectPersist":true,"collectNetwork":true,"collectInventory":true,"collapsePeriodic":true}`。随 agent 下次注册（重连或重启）生效；`collectNetwork` 在 Linux eBPF 与 Windows ETW 路径生效 |
-| GET | `/api/assets/{id}/profile` | 资产画像：区域、暴露级别、云环境、监听端口、依赖与 AI 标注。改标注、指派区域与资产图谱、攻击面、区域定义等接口见 [资产图谱与攻击面](asset-map.md#接口) |
+| GET | `/api/assets/{id}/profile` | 资产画像：区域、暴露级别、云环境、监听端口、依赖、AI 标注，以及 `groupId`、`location`、`notes`、`ownerContact`（组 viewer 省略邮箱与手机）。改标注、指派区域与资产图谱、攻击面、区域定义等接口见 [资产图谱与攻击面](asset-map.md#接口) |
+| PUT | `/api/assets/{id}/metadata` | 组 analyst；更新资产负责人（`ownerContactId`，须同组，空串清空）、地理位置（`location`）与备注（`notes`），记审计；资产迁组、退组或删组时自动清空负责人 |
+| GET / POST | `/api/contacts` | 组 viewer / 组 admin；按 `?groupId=` 列出组内联系人（含关联资产数；viewer 省略 `email`/`phone`），新建 `{groupId,name,email?,phone?,org?,note?}` 记审计 |
+| PUT / DELETE | `/api/contacts/{id}` | 组 admin；修改或删除联系人（删除时资产 `owner_contact_id` 置空），记审计 |
 | GET | `/api/vulns/summary` | viewer；组内有软件清单的资产漏洞汇总（可修复、高危、暴露、暂无修复），最多 500 台，见 [软件漏洞](vulns.md) |
 | GET | `/api/assets/{id}/vulns` | viewer；单台资产的完整漏洞报告，见 [软件漏洞](vulns.md) |
+| GET | `/api/assets/{id}/change-records?limit=` | viewer；按 `(asset_id, committed_at)` 索引返回单台资产最近关联的外部仓库变更记录（默认 20 条、最大 100 条；含仓库、短/长 sha、提交时间、作者、标题与正文、改动文件数与路径、命中线索；仅作时间线佐证，不是权威事实） |
 | GET | `/api/asset-map?groupId=` | viewer；资产图谱节点与有向边，见 [资产图谱与攻击面](asset-map.md#接口) |
 | GET | `/api/attack-surface?groupId=` | viewer；攻击面汇总、暴露面与盲区 |
 | GET / POST | `/api/zones` | viewer / 组 admin；区域定义，同名 409。`responseTier` 为自主响应处置等级 `lab` / `production` / `core`，不传为不指定（区域内资产按 AI 定级） |
@@ -149,7 +189,8 @@ Base: `http://<server>:8080`。除 `POST /api/login` 外全部需要会话 cooki
 | PUT | `/api/assets/{id}/zone` | 组 admin；`{zoneId}`，null 回到自动划分 |
 | GET | `/api/containments?state=&assetId=&page=&pageSize=` | viewer；自主响应决策记录 `{items,total}`，按组可见，来源主机在别组时不给主机名；`state` 可逗号分隔多个（active / executed / expired / lifted / held / skipped / failed） |
 | GET | `/api/audit/chain` | 平台 admin；完整核对审计链：`{enabled,sealedSeq,unsealed,ok,brokenAt,reason}`。没配指令签名私钥时 `enabled:false`，见 [自主响应设计](autonomous-response-design.md#p5-进展2026-11-05) |
-| GET | `/api/containments/status` | 登录用户；开关、范围、租约时长、近一小时处置与熔断计数、生效中数量 |
+| GET | `/api/containments/status` | 登录用户；开关、范围、租约时长、近一小时处置与熔断计数、生效中数量；`unavailable` 表示没开 `RESPONSE_ENABLED`，`enabledLocked` / `scopeLocked` 表示被环境变量锁定 |
+| PUT | `/api/containments/config` | 全局 admin；`{enabled, scope}` 开关自主响应、改范围（`lab` / `all`），各节点 5 秒内生效，记审计。被环境变量锁定的字段改动返回 409，没开 `RESPONSE_ENABLED` 时开启返回 409 |
 | POST | `/api/containments/{id}/lift` | 组 analyst；`{reason?}` 人工解除封锁、隔离主机、隔离容器，或恢复隔离文件、锁定账号：下发恢复动作，送达才记 lifted；解除之前的证据不再触发同一处置。结束进程撤不回、不在生效中的返回 409 |
 | PUT | `/api/assets/{id}/response-tier` | 组 admin；`{tier}` 人工指定自主响应处置等级并锁定（AI 不再覆盖），null 解锁并请 AI 重新定级；运行 OpenXDR server 的资产始终按核心处理，见 [自主响应设计](autonomous-response-design.md) |
 | POST | `/api/assets/{id}/annotate` | 组 analyst；请求 AI 重新标注，未配置模型返回 503 |
@@ -358,6 +399,20 @@ URL 更改默认保留旧积压目标；movePending=true 显式改投尚未发�
 `timestamp + "." + eventId + "." + rawBody` 计算 HMAC-SHA256，签名为小写十六进制。
 接收方须校验时间窗口（建议 5 分钟）、签名并持久去重。事件可能重复及乱序，使用 revision 防止旧状态覆盖新状态。
 
+### 外部变更记录源（GitHub 提交同步）
+
+把外部代码与基础设施配置仓库的提交记录增量同步入库，确定性抽取资产线索（主机名、`rs-<主机名>` 别名、内网 FQDN、唯一归属 IP、PVE VMID 如 `VM 145` / `pve1 VM 116`、LXC 容器名）关联纳管资产，在研判、Pi 调查与结案审计中作为非权威时间线佐证注入。只读访问令牌使用 `HOST_CREDENTIAL_KEY` 绑定记录 ID 加密存储；只存提交元数据、说明与改动文件路径，不存文件内容与 diff。
+
+浏览器管理入口（全局 admin，cookie）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/system-integrations/change-sources` | 返回 `{vaultConfigured, items}`，只暴露令牌是否已配置及尾号提示 `tokenHint`，永不返回密文或明文 |
+| POST | `/api/system-integrations/change-sources` | 创建来源 `{provider?:"github", repo:"owner/repo", name?, branch?, token?, enabled}`；携带 `token` 但未配 `HOST_CREDENTIAL_KEY` 返回 503，同仓库重复返回 409 |
+| PUT | `/api/system-integrations/change-sources/{id}` | 更新来源；`token` 留空保留原令牌，`clearToken:true` 清除已保存令牌；变更 `repo` 或 `branch` 时重置增量游标 |
+| DELETE | `/api/system-integrations/change-sources/{id}` | 删除该变更记录源及其已入库的提交记录与资产关联 |
+| POST | `/api/system-integrations/change-sources/{id}/sync` | 立即触发单源增量同步（与后台单活周期循环按源级锁互斥），返回 `{added, source}` |
+
 
 ## 独立欺骗引擎
 
@@ -404,3 +459,17 @@ URL 更改默认保留旧积压目标；movePending=true 显式改投尚未发�
 不返回模型凭据、提示词或原始工具结果。仅有本版本上线后的记录。
 
 运行中记录的 `heartbeat_valid` 按事件当前执行身份与心跳判断；为 false 时界面显示未确认，不能据旧 running 记录断言任务仍在运行。
+
+### 运维意图登记
+
+集成 Token 授权 `intents:write` 后，可 POST `/api/integration/v1/intents` 登记运维意图，请求体与控制台的 `POST /api/intents` 相同。
+登记人记为 `integration:<集成 ID>`，只能为事实库里持有人是这个集成的钥匙与通道登记，主机限于集成被授权的组；
+返回 `{"id","ref","startsAt","expiresAt","late"}`。凯伊等运维会话动生产前用它登记，Token 不放在纳管主机上。
+研判怎么用意图见 [自治总控设计](autonomy-controller-design.md)。
+
+### 外部流量接入
+
+集成 Token 授权 `flows:write` 且恰好一个组后，可 POST 一条标签式 JSON 到
+`/api/integration/v1/flows/ntopng/events` 或 `/api/integration/v1/flows/nprobe/events`。
+报文上限 256 KiB，持久队列确认后返回 202，失败保留原报文重试；重复提交幂等。
+字段、时间口径、导入工具与资产归属边界见 [流量接入](../integrations/flows/README.md)。

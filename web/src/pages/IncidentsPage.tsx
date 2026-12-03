@@ -15,7 +15,7 @@ import { useFlash } from '../components/useFlash'
 import { LoadError } from '../components/LoadError'
 import { ResolveModal } from '../components/ResolveModal'
 import { agreesWithAI, proposalNote, verdictStatus } from '../components/verdict'
-import { INCIDENT_STATUSES, IncidentStatusTag, SeverityTag, errText, incidentStatusKey } from '../components/format'
+import { INCIDENT_STATUSES, IncidentStatusTag, ResolutionSourceTag, SeverityTag, errText, incidentStatusKey } from '../components/format'
 import { FilterCard, Page, STICKY_HEADER, WIDE_ONLY, useWideTable } from '../components/Page'
 import { useI18n } from '../i18n'
 
@@ -71,7 +71,7 @@ export function IncidentsPage() {
 
   const activeQ = q.trim().toLowerCase()
   const hasClientFilter = Boolean(activeQ || sevFilter || verdictFilter)
-  const allRows = query.data?.items ?? []
+  const allRows = useMemo(() => query.data?.items ?? [], [query.data?.items])
   const rows = useMemo(() => allRows.filter(r =>
     (!sevFilter || r.severity === sevFilter) &&
     (!verdictFilter || (verdictFilter === 'none' ? !r.aiVerdict?.verdict : r.aiVerdict?.verdict === verdictFilter)) &&
@@ -256,16 +256,16 @@ export function IncidentsPage() {
             } : undefined}
             columns={[
               { title: t('thSeverity'), dataIndex: 'severity', width: 95, sorter: (a, b) => a.severity - b.severity, render: v => <SeverityTag value={v} /> },
-              { title: t('thTitle'), dataIndex: 'title', ellipsis: wideTable, sorter: (a, b) => (a.title ?? a.id).localeCompare(b.title ?? b.id), render: (v, r) => <Link to={`/incidents/${r.id}`}>{v ?? r.id}</Link> },
+              { title: t('thTitle'), dataIndex: 'title', sorter: (a, b) => (a.title ?? a.id).localeCompare(b.title ?? b.id), render: (v, r) => <Link to={`/incidents/${r.id}`}>{v ?? r.id}</Link> },
               {
                 responsive: WIDE_ONLY, title: t('group'), dataIndex: 'groupId', width: 140, ellipsis: true,
                 sorter: (a, b) => (groups.find(g => g.id === a.groupId)?.name ?? '').localeCompare(groups.find(g => g.id === b.groupId)?.name ?? ''),
                 render: v => groups.find(g => g.id === v)?.name ?? '-',
               },
               {
-                title: t('thStatus'), dataIndex: 'status', width: 130,
+                title: t('thStatus'), dataIndex: 'status', width: 145,
                 sorter: (a, b) => a.status.localeCompare(b.status),
-                render: (v, r) => <Space size={4} wrap><IncidentStatusTag value={v} retriage={r.retriage} triageStartedAt={r.triageStartedAt} />{r.closureProposal && <Tag color="purple" variant="filled">{t('proposalTag')}</Tag>}</Space>,
+                render: (v, r) => <Space size={4} wrap><IncidentStatusTag value={v} retriage={r.retriage} triageStartedAt={r.triageStartedAt} />{done(r) && <ResolutionSourceTag value={r.resolutionSource} systemOnly />}{r.closureProposal && <Tag color="purple" variant="filled">{t('proposalTag')}</Tag>}</Space>,
               },
               {
                 responsive: WIDE_ONLY, title: t('thVerdict'), width: 150,

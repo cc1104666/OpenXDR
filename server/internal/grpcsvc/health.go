@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"io"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"entgo.io/ent/dialect/sql"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"openxdr/server/ent"
 	"openxdr/server/ent/asset"
 	"openxdr/server/pb"
 )
@@ -40,6 +43,51 @@ type collectorHealth struct {
 	DroppedEvents   uint64                `json:"droppedEvents"`
 	WriteBlocked    bool                  `json:"writeBlocked"`
 	Capabilities    map[string]capability `json:"capabilities"`
+	// Stopping 只出现在 agent 收到停止信号后的最后一次上报：失联巡视据此区分「被停止」「主机关机」与普通失联
+	Stopping *stopping `json:"stopping,omitempty"`
+}
+
+// stopping agent 停止前的告知：谁、用什么信号、何时停的，以及当时的系统状态。
+type stopping struct {
+	AtUnixMs int64  `json:"atUnixMs"`
+	Signal   string `json:"signal"`
+	// SenderPid 0 表示拿不到发送方（Windows 控制台事件、信号来源不可知）
+	SenderPid   uint32 `json:"senderPid"`
+	SenderComm  string `json:"senderComm"`
+	SystemState string `json:"systemState"`
+	// Shutdown agent 认定这是主机关机或重启（如 systemctl is-system-running = stopping）
+	Shutdown bool `json:"shutdown"`
+}
+
+// checkStopping 停止告知要进通知与告警正文：信号只认约定的几种，文字有界、不带控制字符，停止时刻贴着采样时刻。
+func checkStopping(s *stopping, reportedMs int64) error {
+	if s == nil {
+		return nil
+	}
+	switch s.Signal {
+	case "SIGTERM", "SIGINT", "CTRL_C", "CTRL_BREAK":
+	default:
+		return status.Error(codes.InvalidArgument, "未知停止信号")
+	}
+	if d := s.AtUnixMs - reportedMs; d > 5*time.Minute.Milliseconds() || d < -5*time.Minute.Milliseconds() {
+		return status.Error(codes.InvalidArgument, "停止时刻与采样时刻相差过大")
+	}
+	if len(s.SenderComm) > 256 || len(s.SystemState) > 64 || !printable(s.SenderComm) || !printable(s.SystemState) {
+		return status.Error(codes.InvalidArgument, "停止告知字段无效")
+	}
+	return nil
+}
+
+func printable(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // safeInteger 前端用 JSON number 读计数，超过 2^53 就失真
@@ -100,9 +148,12 @@ func parseHealth(raw string, now time.Time) (collectorHealth, error) {
 	if r := h.Receipts; r != nil && (r.Pending > 256 || r.Incomplete > 256 || r.Pending+r.Incomplete > 256) {
 		return h, status.Error(codes.InvalidArgument, "回执缓存数量越界")
 	}
+	if err := checkStopping(h.Stopping, h.ReportedUnixMs); err != nil {
+		return h, err
+	}
 	known := func(name string) bool {
 		switch name {
-		case "process", "files", "network", "dns", "auth", "inventory", "local-accounts", "persist", "kmod", "powershell", "software":
+		case "process", "files", "network", "dns", "auth", "inventory", "local-accounts", "persist", "kmod", "powershell", "software", "ssh-keys":
 			return true
 		}
 		return false
@@ -145,18 +196,21 @@ func (s *Server) ReportHealth(ctx context.Context, req *pb.HealthRequest) (*pb.H
 	if err != nil {
 		return nil, status.Error(codes.Internal, "状态编码失败")
 	}
-	n, err := s.DB.Asset.Update().Where(asset.AgentIDEQ(id), newerSnapshot(asset.FieldCollectorHealth, h.BootID, h.Sequence, h.ReportedUnixMs)).
+	n, err := s.DB.Asset.Update().Where(asset.AgentIDEQ(id), asset.RetiredAtIsNil(), newerSnapshot(asset.FieldCollectorHealth, h.BootID, h.Sequence, h.ReportedUnixMs)).
 		SetCollectorHealth(raw).SetLastSeen(now).Save(ctx)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "采集状态保存失败")
 	}
 	if n == 0 {
-		exists, err := s.DB.Asset.Query().Where(asset.AgentIDEQ(id)).Exist(ctx)
+		a, err := s.DB.Asset.Query().Where(asset.AgentIDEQ(id)).First(ctx)
+		if ent.IsNotFound(err) {
+			return nil, status.Error(codes.NotFound, "agent 尚未注册")
+		}
 		if err != nil {
 			return nil, status.Error(codes.Internal, "资产核对失败")
 		}
-		if !exists {
-			return nil, status.Error(codes.NotFound, "agent 尚未注册")
+		if a.RetiredAt != nil {
+			return nil, status.Error(codes.PermissionDenied, "主机已下线，需用接入令牌重新接入")
 		}
 	}
 	return &pb.HealthAck{}, nil

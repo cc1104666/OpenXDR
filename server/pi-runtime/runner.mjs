@@ -1,13 +1,63 @@
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { Agent } from '@earendil-works/pi-agent-core';
 import { createModels, createProvider } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
-import { modelFallback } from './model-fallback.mjs';
 import { contextBudget } from './context-budget.mjs';
+import { modelFallback, noThinking } from './model-fallback.mjs';
 
 const textOf = message => (message?.content || [])
   .filter(part => part.type === 'text').map(part => part.text).join('');
+
+// 底层错误链里的 code 与说明（undici 的 terminated 下面挂着 UND_ERR_SOCKET「other side closed」、
+// UND_ERR_BODY_TIMEOUT 之类真正的原因），不带地址与凭据以外的东西
+const causes = error => {
+  const out = [];
+  for (let e = error, depth = 0; e && depth < 5; e = e.cause, depth++) {
+    const text = [e.code, e.message].filter(Boolean).join(' ');
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out.join(' ← ');
+};
+
+// 记下模型请求在传输层的最后一次失败：Pi 只把错误的 message（常常只有 terminated）写进结果，
+// 这里补上底层原因、已收到的字节数与请求开始后的耗时，排查时才分得清是超时、对端断开还是代理掐掉
+export function traced(fetch) {
+  const state = { failure: '' };
+  state.fetch = async (input, init) => {
+    const started = Date.now();
+    const elapsed = () => `${Math.round((Date.now() - started) / 1000)}s`;
+    let response;
+    try {
+      response = await fetch(input, init);
+    } catch (error) {
+      if (!init?.signal?.aborted) state.failure = `请求未建立（${causes(error)}，${elapsed()}）`;
+      throw error;
+    }
+    if (!response.body) return response;
+    const reader = response.body.getReader();
+    let bytes = 0;
+    const body = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) return controller.close();
+          bytes += value.byteLength;
+          controller.enqueue(value);
+        } catch (error) {
+          if (!init?.signal?.aborted) {
+            state.failure = `HTTP ${response.status} 响应读到一半中断（${causes(error)}，已收 ${bytes} 字节，${elapsed()}）`;
+          }
+          controller.error(error);
+        }
+      },
+      cancel: reason => reader.cancel(reason),
+    });
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+  return state;
+}
 
 // 每个进程只处理一次 run；工具全部回调平台，不注册本机文件或 shell 工具。
 export async function run(request, send, callTool, signal) {
@@ -19,16 +69,23 @@ export async function run(request, send, callTool, signal) {
     throw new Error('api_base 必须是无内嵌凭据的 HTTP(S) 地址');
   }
   const maxTurns = request.max_turns ?? 32;
-  const maxTokens = request.max_tokens ?? 8192;
+  const maxTokens = request.max_tokens ?? 32768;
+  const contextWindow = request.context_window || 128000;
   if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 1000 ||
       !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 65536) {
     throw new Error('max_turns 或 max_tokens 超出范围');
+  }
+  if (!Number.isInteger(contextWindow) || contextWindow < 16384 || contextWindow > 4194304) {
+    throw new Error('context_window 超出范围');
   }
   const tools = request.tools ?? [];
   if (!Array.isArray(tools) || new Set(tools.map(tool => tool.name)).size !== tools.length ||
       tools.some(tool => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tool.name) || tool.parameters?.type !== 'object')) {
     throw new Error('工具名称或参数 schema 无效');
   }
+  const sessionHeaders = endpoint.hostname.toLowerCase() === 'opencode.ai'
+    ? { 'x-opencode-session': randomUUID(), 'x-opencode-client': 'pi' }
+    : undefined;
   const models = createModels();
   models.setProvider(createProvider({
     id: 'openxdr', name: 'OpenXDR', baseUrl: endpoint.href,
@@ -38,15 +95,18 @@ export async function run(request, send, callTool, signal) {
       id: request.model, name: request.model, api: 'openai-completions', provider: 'openxdr',
       baseUrl: endpoint.href, reasoning: false, input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 0, maxTokens,
+      contextWindow: 0, maxTokens, // 0 关掉 pi-ai 按窗口压低输出上限的算法，改用 contextBudget
       compat: { supportsDeveloperRole: false, supportsReasoningEffort: false },
+      ...(sessionHeaders ? { headers: sessionHeaders } : {}),
     }],
   }));
   let turns = 0;
   const routing = modelFallback(request);
-  const budget = contextBudget({ contextWindow: 128000, maxTokens, systemPrompt: request.system_prompt, tools });
+  const transport = traced(routing.fetch);
   let limited = false;
+  const budget = contextBudget({ contextWindow, maxTokens, systemPrompt: request.system_prompt, tools });
   const agent = new Agent({
+    transformContext: async messages => budget.fit(messages),
     initialState: {
       model: models.getModel('openxdr', request.model),
       systemPrompt: request.system_prompt || '', thinkingLevel: 'off',
@@ -61,12 +121,10 @@ export async function run(request, send, callTool, signal) {
       })),
     },
     toolExecution: 'sequential',
-    // GLM 的本地兼容端点不会从 SDK thinkingLevel 推断模板开关。
-    streamFn: (model, context, options) => models.streamSimple(model, { ...context, messages: budget.fit(context.messages) }, {
-      ...options, maxTokens: budget.maxTokens(), fetch: routing.fetch,
-      ...(/(^|\/)glm[-_.]/i.test(request.model) ? {
-        samplingParams: { ...options?.samplingParams, chat_template_kwargs: { enable_thinking: false } },
-      } : {}),
+    // 兼容端点不会从 SDK thinkingLevel 推断思考开关，按模型显式关闭，免得思考占满输出额度。
+    streamFn: (model, context, options) => models.streamSimple(model, context, {
+      ...options, maxTokens: budget.maxTokens(), fetch: transport.fetch,
+      samplingParams: { ...options?.samplingParams, ...noThinking(request.model) },
     }),
     shouldStopAfterTurn: ({ message }) => {
       turns++;
@@ -74,7 +132,11 @@ export async function run(request, send, callTool, signal) {
       return limited;
     },
   });
-  agent.subscribe(event => { if (event.type === 'message_end') budget.observe(event.message); routing.annotate(event); send({ type: 'event', event }); });
+  agent.subscribe(event => {
+    if (event.type === 'message_end') budget.observe(event.message);
+    routing.annotate(event);
+    send({ type: 'event', event });
+  });
   const abort = () => agent.abort();
   signal?.throwIfAborted();
   signal?.addEventListener('abort', abort, { once: true });
@@ -83,7 +145,8 @@ export async function run(request, send, callTool, signal) {
     signal?.throwIfAborted();
     const last = agent.state.messages.findLast(message => message.role === 'assistant');
     if (!last || ['error', 'aborted'].includes(last.stopReason)) {
-      throw new Error(last?.errorMessage || 'Pi 未返回有效结果');
+      const detail = last?.stopReason === 'error' && transport.failure ? `：${transport.failure}` : '';
+      throw new Error((last?.errorMessage || 'Pi 未返回有效结果') + detail);
     }
     send({ type: 'result', response: textOf(last), turns,
       stop_reason: limited ? 'max_turns' : last.stopReason });

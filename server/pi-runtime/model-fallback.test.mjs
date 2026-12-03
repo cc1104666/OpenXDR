@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { modelFallback } from './model-fallback.mjs';
+import { modelFallback, noThinking } from './model-fallback.mjs';
 
 test('额度失败切换、冷却、按实际模型标记且重建模板参数', async () => {
   const calls = [];
@@ -28,6 +28,12 @@ test('认证失败、坏请求、网络错误以及流中断不重放', async ()
     if (status === 200) await assert.rejects(response.text());
     assert.equal(calls, 1);
   }
+  const cause = Object.assign(new TypeError('fetch failed'), { code: 'UND_ERR_HEADERS_TIMEOUT' });
+  const route = modelFallback({ model: 'a', api_base: 'http://local/v1', fallback_models: 'b' }, async () => { throw cause; });
+  await assert.rejects(
+    route.fetch('http://local/v1/chat/completions', { body: '{"model":"a"}' }),
+    err => err.message === '连接推理服务失败' && err.cause === cause,
+  );
 });
 
 test('全部失败与取消不会返回成功，沙箱与本机策略保持一致', async () => {
@@ -72,4 +78,28 @@ test('跨供应商不转发 OpenCode 会话标识，切入 OpenCode 时生成专
     await route.fetch(first+'/chat/completions',{body:'{"model":"a"}',headers:{'x-opencode-session':'origin-session','x-opencode-client':'pi'}});
     assert.equal(calls,2);
   }
+});
+
+test('关闭思考：按模型选参数，认不出的只在开了 AI_TEMPLATE_NO_THINKING 时发，切到备用模型同样生效', async t => {
+  const saved = process.env.AI_TEMPLATE_NO_THINKING;
+  t.after(() => { if (saved === undefined) delete process.env.AI_TEMPLATE_NO_THINKING; else process.env.AI_TEMPLATE_NO_THINKING = saved; });
+  delete process.env.AI_TEMPLATE_NO_THINKING;
+  const glm = { chat_template_kwargs: { enable_thinking: false } };
+  const deepseek = { thinking: { type: 'disabled' } };
+  assert.deepEqual(noThinking('org/GLM-5.3'), glm);
+  assert.deepEqual(noThinking('deepseek-flash'), deepseek);
+  assert.deepEqual(noThinking('/model'), {});
+  process.env.AI_TEMPLATE_NO_THINKING = 'true';
+  const template = { thinking: false, enable_thinking: false };
+  assert.deepEqual(noThinking('/model'), { chat_template_kwargs: template });
+  assert.deepEqual(noThinking('org/GLM-5.3'), glm);
+  assert.deepEqual(noThinking('deepseek-flash'), deepseek);
+  let last;
+  const route = modelFallback({ model: 'deepseek-flash', api_base: 'http://local/v1', fallback_models: '/model' }, async (_, init) => {
+    last = JSON.parse(init.body);
+    return new Response('{}', { status: last.model === '/model' ? 200 : 429 });
+  });
+  await route.fetch('http://local/v1/chat/completions', { body: JSON.stringify({ model: 'deepseek-flash', messages: [], ...deepseek }) });
+  assert.equal(last.thinking, undefined);
+  assert.deepEqual(last.chat_template_kwargs, template);
 });

@@ -33,14 +33,29 @@ type AuditLog func(*sql.Selector)
 // BeaconBaseline is the predicate function for beaconbaseline builders.
 type BeaconBaseline func(*sql.Selector)
 
+// ChangeRecord is the predicate function for changerecord builders.
+type ChangeRecord func(*sql.Selector)
+
+// ChangeRecordAsset is the predicate function for changerecordasset builders.
+type ChangeRecordAsset func(*sql.Selector)
+
+// ChangeSource is the predicate function for changesource builders.
+type ChangeSource func(*sql.Selector)
+
 // Command is the predicate function for command builders.
 type Command func(*sql.Selector)
 
 // CommandPolicy is the predicate function for commandpolicy builders.
 type CommandPolicy func(*sql.Selector)
 
+// Contact is the predicate function for contact builders.
+type Contact func(*sql.Selector)
+
 // Containment is the predicate function for containment builders.
 type Containment func(*sql.Selector)
+
+// CustomRule is the predicate function for customrule builders.
+type CustomRule func(*sql.Selector)
 
 // DecoyDeployment is the predicate function for decoydeployment builders.
 type DecoyDeployment func(*sql.Selector)
@@ -62,6 +77,9 @@ type Event func(*sql.Selector)
 
 // ExternalTicket is the predicate function for externalticket builders.
 type ExternalTicket func(*sql.Selector)
+
+// Fact is the predicate function for fact builders.
+type Fact func(*sql.Selector)
 
 // Finding is the predicate function for finding builders.
 type Finding func(*sql.Selector)
@@ -108,17 +126,29 @@ type IntegrationToken func(*sql.Selector)
 // Intel is the predicate function for intel builders.
 type Intel func(*sql.Selector)
 
+// Intent is the predicate function for intent builders.
+type Intent func(*sql.Selector)
+
 // Memory is the predicate function for memory builders.
 type Memory func(*sql.Selector)
 
 // ProcessBaseline is the predicate function for processbaseline builders.
 type ProcessBaseline func(*sql.Selector)
 
+// Question is the predicate function for question builders.
+type Question func(*sql.Selector)
+
 // Report is the predicate function for report builders.
 type Report func(*sql.Selector)
 
 // ReportRead is the predicate function for reportread builders.
 type ReportRead func(*sql.Selector)
+
+// SSHKeyBaseline is the predicate function for sshkeybaseline builders.
+type SSHKeyBaseline func(*sql.Selector)
+
+// SSHKeyObservation is the predicate function for sshkeyobservation builders.
+type SSHKeyObservation func(*sql.Selector)
 
 // SSHLogin is the predicate function for sshlogin builders.
 type SSHLogin func(*sql.Selector)
@@ -131,6 +161,12 @@ type SessionMessage func(*sql.Selector)
 
 // Setting is the predicate function for setting builders.
 type Setting func(*sql.Selector)
+
+// StandingRule is the predicate function for standingrule builders.
+type StandingRule func(*sql.Selector)
+
+// StandingRuleRun is the predicate function for standingrulerun builders.
+type StandingRuleRun func(*sql.Selector)
 
 // Suppression is the predicate function for suppression builders.
 type Suppression func(*sql.Selector)

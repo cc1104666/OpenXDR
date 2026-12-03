@@ -265,6 +265,55 @@ func TestGraph(t *testing.T) {
 	}
 }
 
+// 纳管主机上容器连宿主机自己的地址（用户部署：172.17.1.8 → server）：容器地址归到宿主机，
+// 不画成待纳管的设备；两台主机都报过的同一个容器地址说不清归谁，照旧当未纳管
+func TestContainerAddressesBelongToTheirHost(t *testing.T) {
+	g := testGroup(t)
+	web, db := g.Assets[0], g.Assets[1]
+	link := func(src string, srcAsset *uuid.UUID, dst string, port int) *ent.AssetLink {
+		return &ent.AssetLink{SrcIP: src, SrcAssetID: srcAsset, DstIP: dst, DstPort: port, Proto: "tcp", Count: 1, LastSeen: time.Now()}
+	}
+	g.Links = append(g.Links,
+		link("172.17.1.8", &web.ID, "10.0.0.1", 8096), // 容器出站，宿主机 agent 按 cgroup 报在 web 名下
+		link("172.17.1.8", nil, "10.0.0.1", 8096),     // 同一条连接在 web 上的入站
+		link("172.18.0.5", &web.ID, "10.0.0.2", 5432),
+		link("172.18.0.5", &db.ID, "10.0.0.1", 80), // 两台主机都有这个地址
+		link("172.18.0.5", nil, "10.0.0.1", 80),    // 它的入站：不知道是哪台的
+	)
+	g.Hosted = hostedAddrs(g.World, g.Links)
+	labels := map[string]string{}
+	for _, n := range g.Graph(time.Now()).Nodes {
+		labels[n.Label] = n.Kind
+	}
+	if _, ok := labels["172.17.1.8"]; ok {
+		t.Fatalf("容器地址不该画成待纳管设备：%v", labels)
+	}
+	if labels["172.18.0.5"] != "discovered" {
+		t.Fatalf("归属不明的地址照旧当未纳管：%v", labels)
+	}
+}
+
+// agent 直接报的容器地址：只被动接收连接的容器（server → 172.17.1.9）也归到宿主机
+func TestReportedContainersBelongToTheirHost(t *testing.T) {
+	g := testGroup(t)
+	web := g.Assets[0]
+	web.Containers = hostedContainers(json.RawMessage(`{"device":{"containers":[
+		{"runtime":"docker","uid":"4f1c2a3b5d6e","name":"jellyfin","addrs":["172.17.1.9","::1","bogus"]}]}}`))
+	if string(web.Containers) != `[{"runtime":"docker","uid":"4f1c2a3b5d6e","name":"jellyfin","addrs":["172.17.1.9"]}]` {
+		t.Fatalf("清单应校验后重编码：%s", web.Containers)
+	}
+	g.Links = append(g.Links, &ent.AssetLink{SrcIP: "10.0.0.1", SrcAssetID: &web.ID, DstIP: "172.17.1.9", DstPort: 8096, Proto: "tcp", Count: 1, LastSeen: time.Now()})
+	g.Hosted = hostedAddrs(g.World, g.Links)
+	for _, n := range g.Graph(time.Now()).Nodes {
+		if n.Label == "172.17.1.9" {
+			t.Fatal("agent 报过的容器地址不该画成待纳管设备")
+		}
+	}
+	if hostedContainers(json.RawMessage(`{"device":{}}`)) != nil {
+		t.Fatal("旧 agent 不报这个键时不能清空库里的清单")
+	}
+}
+
 func TestSurface(t *testing.T) {
 	s := testGroup(t).Surface()
 	if len(s.Exposures) != 3 {
@@ -365,5 +414,50 @@ func TestAnnotationTier(t *testing.T) {
 		if err != nil || ann.Tier != c.want || ann.TierReason == "" {
 			t.Errorf("%s → %q（%s）%v，期望 %q", c.answer, ann.Tier, ann.TierReason, err, c.want)
 		}
+	}
+}
+
+func TestBatchWatermarkMonotonic(t *testing.T) {
+	t0 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+	idLow := uuid.MustParse("00000000-0000-7000-8000-000000000001")
+	idMid := uuid.MustParse("00000000-0000-7000-8000-000000000002")
+	idHigh := uuid.MustParse("00000000-0000-7000-8000-000000000003")
+
+	// 乱序批次：最大值不在末尾，必须选出最大 (ts, id)
+	ts, id, adv := batchWatermark([]*ent.Event{
+		{Ts: t1, ID: idLow},
+		{Ts: t2, ID: idLow},
+		{Ts: t0, ID: idHigh},
+	}, t1, idMid)
+	if !adv || !ts.Equal(t2) || id != idLow {
+		t.Fatalf("乱序批次应选出 (t2, idLow)，实际=(%v, %v, %v)", ts, id, adv)
+	}
+
+	// 同时间戳：比较 UUID 大小
+	ts, id, adv = batchWatermark([]*ent.Event{
+		{Ts: t1, ID: idHigh},
+		{Ts: t1, ID: idLow},
+	}, t1, idMid)
+	if !adv || !ts.Equal(t1) || id != idHigh {
+		t.Fatalf("同时间戳应选出最大 ID，实际=(%v, %v, %v)", ts, id, adv)
+	}
+
+	// 全部是迟到历史事件：游标不可回退
+	ts, id, adv = batchWatermark([]*ent.Event{
+		{Ts: t0, ID: idHigh},
+		{Ts: t1, ID: idLow},
+	}, t1, idMid)
+	if adv || !ts.Equal(t1) || id != idMid {
+		t.Fatalf("迟到事件不应回退游标，实际=(%v, %v, %v)", ts, id, adv)
+	}
+
+	// 与当前游标完全相等：不推进
+	ts, id, adv = batchWatermark([]*ent.Event{
+		{Ts: t1, ID: idMid},
+	}, t1, idMid)
+	if adv || !ts.Equal(t1) || id != idMid {
+		t.Fatalf("等于当前游标不应推进，实际=(%v, %v, %v)", ts, id, adv)
 	}
 }

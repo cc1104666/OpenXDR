@@ -25,16 +25,17 @@ import (
 	"openxdr/server/internal/audit"
 	"openxdr/server/internal/commandgate"
 	"openxdr/server/internal/commandreview"
+	"openxdr/server/internal/fpstats"
 	"openxdr/server/internal/modelroute"
 	"openxdr/server/internal/sigma"
 	"openxdr/server/internal/suppress"
 	"openxdr/server/internal/triage"
 )
 
-// ErrUnavailable 模型调不通：草案留在待批准，兜底循环下一轮重试
+// ErrUnavailable 模型调不通或回复被截断：草案留在待批准，兜底循环下一轮重试
 var ErrUnavailable = errors.New("AI 审计员暂时不可用")
 
-// Judge 评审一份材料，返回是否批准与一句理由。调不通的错误要包上 ErrUnavailable，其余错误视为回复不合格、按拒绝
+// Judge 评审一份材料，返回是否批准与一句理由。调不通与回复被截断的错误要包上 ErrUnavailable，其余错误视为回复不合格、按拒绝
 type Judge func(ctx context.Context, model, material string) (approve bool, reason string, err error)
 
 type Reviewer struct {
@@ -70,9 +71,13 @@ func New(db *ent.Client, store *suppress.Store, rules sigma.Catalog, endpoint fu
 				}
 				return nil
 			}
-			llm.NoThinking, llm.MaxTokens, llm.OnUsage = true, 512, onUsage
+			llm.NoThinking, llm.MaxTokens, llm.OnUsage = true, triage.ShortReplyTokens, onUsage
 			reply, err := llm.Chat(ctx, []triage.Message{{Role: "system", Content: prompt}, {Role: "user", Content: material}}, nil)
 			if err != nil {
+				return false, "", fmt.Errorf("%w：%v", ErrUnavailable, err)
+			}
+			// 截断是模型或配置的问题，不是草案不合格：留待下一轮，不按拒绝进冷却
+			if err := reply.Truncated(); err != nil {
 				return false, "", fmt.Errorf("%w：%v", ErrUnavailable, err)
 			}
 			return commandreview.Verdict(reply.Content)
@@ -94,7 +99,7 @@ const prompt = `你是 OpenXDR 的抑制审计员，替组管理员决定一条�
 const reviewTimeout = 2 * time.Minute
 
 // Review 评审一条草案，返回评审后的状态（active / rejected；没配模型或已被处理时为库里当前状态）与理由。
-// 读写库失败、ctx 取消与模型调不通（ErrUnavailable）返回错误，草案不动；回复不合格按拒绝记下
+// 读写库失败、ctx 取消与模型调不通、回复被截断（ErrUnavailable）返回错误，草案不动；回复不合格按拒绝记下
 func (r *Reviewer) Review(ctx context.Context, id uuid.UUID) (string, string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -199,20 +204,29 @@ func (r *Reviewer) Run(ctx context.Context) {
 	}
 }
 
-// Sweep 评审 before 之前生成、仍待批准的草案，先来先审。模型调不通就结束本轮，不对着坏端点逐条重试
+// Sweep 评审 before 之前生成、仍待批准的草案，先来先审，按 (created_at, id) 游标分页扫完：
+// 留人工的草案（严重度来自内存规则，SQL 表达不了）再多也挡不住后面可 AI 评审的。模型调不通就结束本轮，不对着坏端点逐条重试
 func (r *Reviewer) Sweep(ctx context.Context, before time.Time) error {
-	ids, err := r.DB.Suppression.Query().
-		Where(suppression.StatusEQ("proposed"), suppression.AssetIDNotNil(), suppression.CreatedAtLT(before)).
-		Order(ent.Asc(suppression.FieldCreatedAt)).Limit(50).IDs(ctx)
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if _, _, err := r.Review(ctx, id); err != nil {
+	var last *ent.Suppression
+	for {
+		q := r.DB.Suppression.Query().Where(suppression.StatusEQ("proposed"), suppression.AssetIDNotNil(), suppression.CreatedAtLT(before))
+		if last != nil {
+			q = q.Where(suppression.Or(suppression.CreatedAtGT(last.CreatedAt), suppression.And(suppression.CreatedAtEQ(last.CreatedAt), suppression.IDGT(last.ID))))
+		}
+		page, err := q.Order(ent.Asc(suppression.FieldCreatedAt), ent.Asc(suppression.FieldID)).Limit(50).Select(suppression.FieldID, suppression.FieldCreatedAt).All(ctx)
+		if err != nil {
 			return err
 		}
+		for _, s := range page {
+			if _, _, err := r.Review(ctx, s.ID); err != nil {
+				return err
+			}
+		}
+		if len(page) < 50 {
+			return nil
+		}
+		last = page[len(page)-1]
 	}
-	return nil
 }
 
 // Submit 草案生成后在后台评审，不阻塞生成方（误报统计一轮可能出好几条）
@@ -267,7 +281,9 @@ func (r *Reviewer) material(ctx context.Context, s *ent.Suppression) (string, er
 	origin := "误报统计（按人工误报结论生成）"
 	if s.SessionID != nil {
 		origin = "AI 会话提议"
-	} else if s.CreatedBy != "fp-stats" {
+	} else if s.CreatedBy == fpstats.CreatedByAI {
+		origin = "AI 研判良性统计（须人工批准）"
+	} else if s.CreatedBy != fpstats.CreatedBy {
 		origin = s.CreatedBy
 	}
 	fmt.Fprintf(&b, "草案来源：%s\n条件（AND）：%s\n", origin, conditions(s.Conditions))
@@ -293,6 +309,10 @@ func (r *Reviewer) material(ctx context.Context, s *ent.Suppression) (string, er
 }
 
 func (r *Reviewer) shouldHoldForHuman(s *ent.Suppression) bool {
+	// 按 AI 研判良性模式出的草案：依据本身出自 AI，再由 AI 批准就是自提自批
+	if s.CreatedBy == fpstats.CreatedByAI {
+		return true
+	}
 	sev := r.ruleSeverity(s.RuleID)
 	if len(s.Conditions) == 0 && sev >= 3 {
 		return true
@@ -379,6 +399,9 @@ func (r *Reviewer) samples(ctx context.Context, s *ent.Suppression) (string, err
 		var raw map[string]any
 		if a.Edges.Event == nil || json.Unmarshal(a.Edges.Event.Raw, &raw) != nil {
 			continue
+		}
+		if a.Edges.Event.Username != nil {
+			sigma.WithActor(raw, *a.Edges.Event.Username)
 		}
 		line := sample(a, raw, fields)
 		if suppress.Matches(s.Conditions, raw) {

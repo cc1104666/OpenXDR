@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,16 +33,23 @@ import (
 	"openxdr/server/internal/aijob"
 	"openxdr/server/internal/api"
 	"openxdr/server/internal/assetmap"
+	"openxdr/server/internal/assetretire"
+	"openxdr/server/internal/attemptoutcome"
 	"openxdr/server/internal/auditchain"
 	"openxdr/server/internal/auth"
+	"openxdr/server/internal/authentik"
+	"openxdr/server/internal/authevents"
 	"openxdr/server/internal/automation"
 	"openxdr/server/internal/beacon"
+	"openxdr/server/internal/changerecords"
 	"openxdr/server/internal/closurereview"
 	"openxdr/server/internal/cluster"
 	"openxdr/server/internal/commandgate"
 	"openxdr/server/internal/commandreview"
 	"openxdr/server/internal/containment"
 	"openxdr/server/internal/correlate"
+	"openxdr/server/internal/customrule"
+	"openxdr/server/internal/decoy"
 	"openxdr/server/internal/enroll"
 	"openxdr/server/internal/eventarchive"
 	"openxdr/server/internal/eventbus"
@@ -48,6 +57,8 @@ import (
 	"openxdr/server/internal/eventsearch"
 	"openxdr/server/internal/feishuapproval"
 	"openxdr/server/internal/findingreview"
+	"openxdr/server/internal/findings"
+	"openxdr/server/internal/flowinput"
 	"openxdr/server/internal/fpstats"
 	"openxdr/server/internal/grpcsvc"
 	"openxdr/server/internal/hostimport"
@@ -59,10 +70,12 @@ import (
 	"openxdr/server/internal/ipdb"
 	"openxdr/server/internal/janitor"
 	"openxdr/server/internal/liveness"
+	"openxdr/server/internal/maintenance"
 	"openxdr/server/internal/modelroute"
 	"openxdr/server/internal/notify"
 	"openxdr/server/internal/piruntime"
 	"openxdr/server/internal/queryrole"
+	"openxdr/server/internal/questions"
 	"openxdr/server/internal/realip"
 	"openxdr/server/internal/repairpolicy"
 	"openxdr/server/internal/report"
@@ -70,12 +83,16 @@ import (
 	"openxdr/server/internal/schedule"
 	"openxdr/server/internal/selfwatch"
 	"openxdr/server/internal/sigma"
+	"openxdr/server/internal/sshkeys"
+	"openxdr/server/internal/standingrules"
 	"openxdr/server/internal/suppress"
+	"openxdr/server/internal/suppressclose"
 	"openxdr/server/internal/suppressreview"
 	"openxdr/server/internal/suricata"
 	"openxdr/server/internal/syslog"
 	"openxdr/server/internal/telemetry"
 	"openxdr/server/internal/temporal"
+	"openxdr/server/internal/threatbook"
 	"openxdr/server/internal/triage"
 	"openxdr/server/internal/ueba"
 	"openxdr/server/internal/vuln"
@@ -84,6 +101,13 @@ import (
 
 func main() {
 	configureLogging()
+	// AI 写给人看的时间按这个时区换算；证据本身一律是 UTC
+	displayTZ, err := time.LoadLocation(getenv("DISPLAY_TZ", "Asia/Shanghai"))
+	if err != nil {
+		slog.Error("DISPLAY_TZ 不是有效时区", "err", err)
+		os.Exit(1)
+	}
+	triage.DisplayLocation = displayTZ
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -93,18 +117,31 @@ func main() {
 	startDirectorySync(ctx, db)
 
 	suppressions := suppress.New(client, time.Duration(getenvInt("SUPPRESSION_RELOAD_SECONDS", 30))*time.Second)
-	go suppressions.Run(ctx)
 	credentialVault := loadCredentialVault()
 	aiConf := newAIConf(client, credentialVault)
 	conf := func() aiconf.Config { return aiConf.Get(ctx) }
 	intelStore, intelFeeds := startIntel(ctx, db, client, func(ctx context.Context) string { return aiConf.Get(ctx).AbuseCHKey })
 
 	rulesPath := getenv("RULES_PATH", "../rules")
-	rules, temporalRules, err := loadDetectionRules(ctx, rulesPath, os.Getenv("TEMPORAL_RULES_PATH"), time.Duration(getenvInt("RULES_RELOAD_SECONDS", 30))*time.Second)
+	rulesReload := time.Duration(getenvInt("RULES_RELOAD_SECONDS", 30)) * time.Second
+	baseRules, temporalRules, err := loadDetectionRules(ctx, rulesPath, os.Getenv("TEMPORAL_RULES_PATH"), rulesReload)
 	if err != nil {
 		slog.Error("检测规则快照加载失败", "err", err)
 		os.Exit(1)
 	}
+	rules, customRules := startCustomRules(ctx, client, baseRules, rulesReload)
+	suppressions.SetRules(rules)
+	if err := cluster.WithLock(ctx, db, "builtin-suppressions", func() error {
+		n, syncErr := suppress.SyncBuiltins(ctx, client, rules, filepath.Join(rulesPath, "benign-chains"))
+		if syncErr == nil && n > 0 {
+			slog.Info("内置良性链已同步", "chains", n)
+		}
+		return syncErr
+	}); err != nil {
+		slog.Error("内置良性链同步失败", "err", err)
+		os.Exit(1)
+	}
+	go suppressions.Run(ctx)
 	if temporalRules != nil {
 		// 过期候选清理与 RETENTION_DAYS 无关：它决定候选表规模，不删原始事件或证据
 		go cluster.RunLeader(ctx, db, "temporal-candidates", func(ctx context.Context) {
@@ -112,12 +149,19 @@ func main() {
 		})
 	}
 	suppressionReviewer := startSuppressionReview(ctx, db, client, suppressions, rules, conf)
+	reviewTimeout := time.Duration(max(1, getenvInt("AI_TIMEOUT_SECONDS", 120))) * time.Second
 	closureReviewer := closurereview.New(client, func() (string, string) { c := conf(); return c.BaseURL, c.APIKey }, func() string { return conf().Model }, aiconf.Recorder(client, "closure_review"))
-	startAnalytics(ctx, db, client, rules, suppressions, suppressionReviewer, closureReviewer.Review)
+	closureReviewer.FallbackModels = func() string { return conf().FallbackModels }
+	closureReviewer.FallbackEndpoints = func() []modelroute.Endpoint { return conf().Routes(false) }
+	closureReviewer.Timeout = reviewTimeout
+	closureReviewer.Rules = rules.Rules
+	closureReviewer.Suppress = suppressions
+	startAnalytics(ctx, db, client, rules, suppressions, suppressionReviewer)
 
 	// 研判与资产标注共用一个端点与模型，每次调用按当时的配置，用量按用途分开记
 	llmFor := func(feature string) *triage.LLM { return newLLM(client, conf, feature) }
-	assetEngine := startAssetMap(ctx, db, client, llmFor, conf)
+	assetEngine, ipDB := startAssetMap(ctx, db, client, llmFor, conf)
+	defer ipDB.Close()
 
 	hub := response.NewHub(client, os.Getenv("RESPONSE_ENABLED") == "true")
 	managementNetworks, err := response.ParseManagementNetworks(os.Getenv("SSH_MANAGEMENT_NETWORKS"))
@@ -128,13 +172,14 @@ func main() {
 	hub.ManagementNetworks = managementNetworks
 	hub.Signer = commandSigner(hub.Enabled)
 	allowlist := isolationAllowlist()
-	triageEngine := startTriage(ctx, db, client, rules, llmFor, hub, allowlist)
-	containmentEngine := startContainment(ctx, db, client, hub, allowlist, llmFor("containment"))
+	triageEngine := startTriage(ctx, db, client, rules, llmFor)
+	notifySettings, webhook := startNotify(ctx, db, client, rules, triageEngine.LLM.Enabled)
+	startMaintenance(ctx, db, client, hub, webhook.Send)
+	containmentEngine, containmentConfig := startContainment(ctx, db, client, hub, allowlist, llmFor("containment"), webhook.Send)
 	// 自身监控：平台节点的 agent 掉线；配了 SELFWATCH_PATRONI_URL（HA 部署）再盯 Patroni 动态配置
 	go cluster.RunLeader(ctx, db, "selfwatch", (&selfwatch.Watch{
 		DB: client, PatroniURL: os.Getenv("SELFWATCH_PATRONI_URL"), Interval: time.Minute,
 	}).Run)
-	notifySettings, webhook := startNotify(ctx, db, client, rules, triageEngine.LLM.Enabled)
 	silentAfter := time.Duration(getenvInt("AGENT_SILENT_MINUTES", 10)) * time.Minute
 	startLiveness(ctx, db, client, webhook, silentAfter)
 	startAutomation(ctx, db, client, webhook)
@@ -150,8 +195,8 @@ func main() {
 		defer router.Close()
 	}
 	defer events.Close()
-	startSyslog(ctx, client, rules, dedupWindow, suppressions, intelStore, events)
-	grpcServer, dists := startGRPC(db, client, rules, dedupWindow, hub, suppressions, intelStore, events)
+	syslogServer := startSyslog(ctx, client, events)
+	startAuthentik(ctx, db, client, events)
 
 	if err := cluster.WithLock(ctx, db, "bootstrap", func() error { return auth.Bootstrap(ctx, client) }); err != nil {
 		slog.Error("初始化 admin 账号失败", "err", err)
@@ -162,37 +207,90 @@ func main() {
 	slog.Info("HTTP 启动", "addr", httpAddr)
 	queryRoles := startQueryRoles(ctx, db, client, dsn)
 	chat := startChat(ctx, db, client, rules, hub, webhook, conf, queryRoles, suppressionReviewer)
+	sshKeysSvc := &sshkeys.Service{
+		DB: client, SQL: db, Suppress: suppressions, Gate: chat.Gate,
+	}
+	grpcServer, dists := startGRPC(db, client, hub, suppressions, events, sshKeysSvc)
 	triageEngine.EndpointEvidence = chat.CollectEndpointEvidence
-	chat.ReviewFinding = (&findingreview.Reviewer{Endpoint: chat.Endpoint, OnUsage: aiconf.Recorder(client, "finding_review")}).Review
+	chat.ReviewFinding = (&findingreview.Reviewer{
+		DB:                client,
+		Endpoint:          chat.Endpoint,
+		FallbackModels:    func() string { return conf().FallbackModels },
+		FallbackEndpoints: func() []modelroute.Endpoint { return conf().Routes(true) },
+		Timeout:           reviewTimeout,
+		OnUsage:           aiconf.Recorder(client, "finding_review"),
+	}).Review
 	repair := &repairpolicy.Store{DB: client}
 	chat.AuthorizeFindingRepair = repair.Authorize
 	chat.RevalidateFindingRepair = repair.Revalidate
 	chat.RecordFindingProbe = repair.RecordProbe
 	chat.VerifyFindingRepair = repair.VerifyDisk
+	chat.FindingRepairCapabilities = func(ctx context.Context, session *ent.AgentSession, f *ent.Finding, cmd, mount string) (findings.RepairCapabilities, error) {
+		return repair.Capabilities(ctx, session.GroupID, session.ID, f, cmd, mount)
+	}
+	chat.RefreshFindingWork = func(ctx context.Context, group uuid.UUID, now time.Time) error {
+		return findings.RefreshWake(ctx, client, group, now, func(ctx context.Context, f *ent.Finding) (findings.RepairCapabilities, error) {
+			return repair.Capabilities(ctx, group, uuid.Nil, f, "", "")
+		})
+	}
 	chat.FindingRepairAvailable = func(ctx context.Context, session *ent.AgentSession, f *ent.Finding) (bool, error) {
 		return repair.HasAssetGrant(ctx, session.GroupID, f.AssetID)
 	}
-	go cluster.RunLeader(ctx, db, "closure-review", closureReviewer.Run)
+	// 良性事件到期仅进入独立结案复核；没有当前证据提案或审计拒绝时继续保留。0 关闭到期扫描。
+	// 到期复核与结案审计共用 closureReviewer，放进同一租约：两条路不会在不同节点为同一事件各调一次模型
+	autoCloseDays := getenvInt("AUTO_CLOSE_BENIGN_DAYS", 7)
+	go cluster.RunLeader(ctx, db, "closure-review", func(ctx context.Context) {
+		var wg sync.WaitGroup
+		if autoCloseDays > 0 {
+			autoClose := &janitor.AutoClose{DB: client, Days: autoCloseDays, Interval: time.Hour, Review: closureReviewer.Review}
+			wg.Go(func() { autoClose.Run(ctx) })
+		}
+		closureReviewer.Run(ctx)
+		wg.Wait()
+	})
+	go cluster.RunLeader(ctx, db, "questions-renewal", func(ctx context.Context) { questions.Run(ctx, client) })
 	go cluster.RunLeader(ctx, db, "triage", triageEngine.Run)
 	scheduler := startScheduler(ctx, db, client, chat, conf, webhook)
 	enrollSvc := loadEnroll(client, silentAfter)
 	routes := http.NewServeMux()
 	routes.Handle("/api/settings/repair-policy", repair.Handler())
 	feishu := &feishuapproval.Service{SQL: db, DB: client, Gate: chat.Gate, Vault: credentialVault, Fallback: webhook.Send}
+	if containmentEngine != nil {
+		feishu.Containment = containmentEngine
+	}
 	if err := cluster.WithLock(ctx, db, "feishu-schema", func() error { return feishu.EnsureSchema(ctx) }); err != nil {
 		slog.Error("飞书审批初始化失败")
 		os.Exit(1)
 	}
 	feishu.Register(routes)
 	go cluster.RunLeader(ctx, db, "feishu-approval", feishu.Run)
+	go cluster.RunLeader(ctx, db, "standing-rules", (&standingrules.Runner{
+		DB:             client,
+		Hub:            hub,
+		Repair:         repair,
+		Notify:         webhook.Send,
+		NotifyApproval: feishuapproval.ApprovalNotifier(client, webhook.Send),
+	}).Run)
 	registerSQLRoutes(routes, db)
 	routes.Handle("GET /api/trusted-sources/candidates", api.TrustedCandidates(client, db))
+	routes.Handle("POST /api/intel/threatbook/lookup", api.ThreatBookLookup(client, &threatbook.Service{
+		DB: db, Key: func(ctx context.Context) string { return aiConf.Get(ctx).ThreatBookKey },
+		PerMinute: getenvInt("THREATBOOK_PER_MINUTE", 5), PerDay: getenvInt("THREATBOOK_PER_DAY", 100),
+	}))
+	routes.Handle("GET /api/ingestion/syslog", api.SyslogStatus(syslogServer))
 	routes.Handle("GET /api/notify/health", api.NotifyHealth(client, notifySettings))
 	routes.Handle("GET /api/audit/chain", api.AuditChain(db, chainKey))
-	routes.Handle("/api/containments", api.Containments(client, hub, containmentEngine))
-	routes.Handle("/api/containments/", api.Containments(client, hub, containmentEngine))
+	routes.Handle("/api/custom-rules", api.CustomRules(client, rules, customRules))
+	routes.Handle("/api/custom-rules/", api.CustomRules(client, rules, customRules))
+	routes.Handle("/api/containments", api.Containments(client, hub, containmentEngine, containmentConfig))
+	routes.Handle("/api/containments/", api.Containments(client, hub, containmentEngine, containmentConfig))
+	deceptionStore := &decoy.Store{DB: client, EnvOn: os.Getenv("DECEPTION_ENABLED")}
+	if err := deceptionStore.Validate(); err != nil {
+		slog.Error("诱饵开关配置无效", "err", err)
+		os.Exit(1)
+	}
 	registerHostRoutes(ctx, routes, db, client, rules, credentialVault, enrollSvc, conf)
-	registerSettingsRoutes(routes, db, client, credentialVault, notifySettings, webhook, aiConf, intelFeeds, enrollSvc, dists)
+	registerSettingsRoutes(routes, db, client, credentialVault, notifySettings, webhook, aiConf, intelFeeds, enrollSvc, dists, deceptionStore)
 	// 冷归档读取默认关闭：EVENT_ARCHIVE_READ=1 才把连接交给 /api/events 与问 AI 入口，关着时行为与改动前一致
 	archiveRead := archiveConn(ctx, db)
 	registerAIRoutes(routes, client, archiveRead, llmFor, assetEngine)
@@ -201,29 +299,67 @@ func main() {
 	routes.Handle("/api/system-integrations", integrations)
 	routes.Handle("/api/system-integrations/", integrations)
 	startIntegrationDelivery(ctx, client, credentialVault, outboundAllow)
-	routes.Handle("/", api.Handler(client, archiveRead, rules, hub, suppressions, intelStore, allowlist, chat))
-	mux := publicMux(auth.Middleware(client, routes), db, client, registry, enrollSvc, dists, events)
+	changeSyncer := &changerecords.Syncer{
+		DB:       client,
+		SQL:      db,
+		Cipher:   api.ChangeTokenCipher(credentialVault),
+		Interval: time.Duration(max(30, getenvInt("CHANGE_SYNC_INTERVAL_SECONDS", 300))) * time.Second,
+	}
+	go cluster.RunLeader(ctx, db, "change-records", changeSyncer.Run)
+	changeRecordsAPI := api.ChangeRecords(client, credentialVault, changeSyncer)
+	routes.Handle("/api/system-integrations/change-sources", changeRecordsAPI)
+	routes.Handle("/api/system-integrations/change-sources/", changeRecordsAPI)
+	routes.Handle("GET /api/assets/{id}/change-records", changeRecordsAPI)
+	control := api.Control(client, webhook.Send)
+	for _, path := range []string{"/api/facts", "/api/facts/", "/api/intents", "/api/intents/", "/api/standing-rules", "/api/standing-rules/", "/api/questions", "/api/questions/"} {
+		routes.Handle(path, control)
+	}
+	sshKeysHandler := api.SSHKeys(client, sshKeysSvc)
+	routes.Handle("/api/ssh-keys", sshKeysHandler)
+	routes.Handle("/api/ssh-keys/", sshKeysHandler)
+	coreHandler := api.Handler(client, archiveRead, rules, hub, suppressions, intelStore, allowlist, chat)
+	routes.Handle("/api/deception/config", api.DeceptionConfig(client, deceptionStore))
+	for _, p := range api.DeceptionManagementPaths {
+		routes.Handle(p, api.GateDeception(deceptionStore, http.StatusNotFound, coreHandler))
+	}
+	routes.Handle("/", coreHandler)
+	mux := publicMux(auth.Middleware(client, routes), db, client, registry, enrollSvc, dists, events, webhook.Send, deceptionStore)
 	// 经反向代理时还原客户端地址，登录退避与审计才按真人计
 	trustedProxies, err := realip.Parse(os.Getenv("TRUSTED_PROXIES"))
 	if err != nil {
 		slog.Error("TRUSTED_PROXIES 配置无效", "err", err)
 		os.Exit(1)
 	}
-	httpServer := &http.Server{Addr: httpAddr, Handler: realip.Middleware(trustedProxies, mux), ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
-	if err := api.StartDeceptionHost(ctx, client, os.Getenv("DYGK_CONTROL_SOCKET")); err != nil {
+	httpServer := &http.Server{Addr: httpAddr, Handler: realip.Middleware(trustedProxies, mux), ReadHeaderTimeout: 10 * time.Second}
+	if err := api.StartDeceptionHost(ctx, client, os.Getenv("DYGK_CONTROL_SOCKET"), deceptionStore); err != nil {
 		slog.Error("欺骗引擎控制通道启动失败", "err", err)
 		os.Exit(1)
 	}
 	serveUntilDone(ctx, httpServer, chat, scheduler, grpcServer)
 }
 
+// leaderLeases 本文件里 cluster.RunLeader 的调用数（含按配置才启动的）：拿到租约的节点每个任务长期占一条连接。
+// 增删单活任务时同步改，TestLeaderLeasesMatchMain 核对
+const leaderLeases = 34
+
 // openStore 连接数据库，在 schema 锁里建表并完成各模块的库结构迁移。
 func openStore(ctx context.Context, dsn string) (*sql.DB, *ent.Client) {
-	db, err := sql.Open("pgx", dsn)
+	db, err := cluster.OpenDB(dsn)
 	if err != nil {
 		slog.Error("数据库连接失败", "err", err)
 		os.Exit(1)
 	}
+	// 默认连接池 = 单活任务租约（单机或拿全租约的节点每个任务占一条）+ 事件队列分片（每片一个并发写入）+ 32 条给 API
+	// 与各任务自己的查询，默认配置下是 99。原来固定 80，扣掉 35 条租约只剩 45 条，不够 32 个分片加上业务并发。
+	// 单机 PostgreSQL 默认 max_connections=100 放得下；多节点时各节点上限之和不要超过数据库的 max_connections
+	maxOpen := max(1, getenvInt("DB_MAX_OPEN_CONNS", leaderLeases+getenvInt("QUEUE_SHARDS", 32)+32))
+	maxIdle := max(0, getenvInt("DB_MAX_IDLE_CONNS", 40))
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
+	db.SetConnMaxLifetime(envDuration("DB_CONN_MAX_LIFETIME", 30*time.Minute))
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	if err := cluster.WithLock(ctx, db, "schema", func() error { return migrateSchema(ctx, db, client) }); err != nil {
 		slog.Error("集群处理状态初始化失败", "err", err)
@@ -245,13 +381,19 @@ func migrateSchema(ctx context.Context, db *sql.DB, client *ent.Client) error {
 	if err := commandgate.UpgradeDefaults(ctx, client); err != nil {
 		return err
 	}
+	if err := standingrules.SeedBuiltins(ctx, client); err != nil {
+		return err
+	}
 	if err := aijob.EnsureSchema(ctx, db); err != nil {
 		return err
 	}
 	if err := response.EnsureVerificationSchema(ctx, db); err != nil {
 		return err
 	}
-	return ingest.EnsureSchema(ctx, db)
+	if err := ingest.EnsureSchema(ctx, db); err != nil {
+		return err
+	}
+	return authevents.EnsureRecordedSince(ctx, db, time.Now().UTC())
 }
 
 // startDirectorySync 目录来源登记、单活同步、运行记录清理与身份图增量更新。
@@ -294,9 +436,10 @@ func startIntel(ctx context.Context, db *sql.DB, client *ent.Client, authKey fun
 }
 
 // startAnalytics 关联、UEBA、外联心跳、保留期清理与自动结案等单活后台任务。
-func startAnalytics(ctx context.Context, db *sql.DB, client *ent.Client, rules sigma.Catalog, suppressions *suppress.Store, reviewer *suppressreview.Reviewer, closureReview func(context.Context, uuid.UUID) (bool, error)) {
+func startAnalytics(ctx context.Context, db *sql.DB, client *ent.Client, rules sigma.Catalog, suppressions *suppress.Store, reviewer *suppressreview.Reviewer) {
 	correlator := &correlate.Engine{
 		DB:            client,
+		SQL:           db,
 		Rules:         rules,
 		Window:        time.Duration(getenvInt("CORRELATE_WINDOW_MINUTES", 30)) * time.Minute,
 		Interval:      time.Duration(getenvInt("CORRELATE_INTERVAL_SECONDS", 10)) * time.Second,
@@ -338,12 +481,7 @@ func startAnalytics(ctx context.Context, db *sql.DB, client *ent.Client, rules s
 	// 事件日分区预建与保留期退役无关：RETENTION_DAYS=0 也要按天建分区
 	partitions := &eventpart.Maintainer{DB: db, Interval: time.Hour}
 	go cluster.RunLeader(ctx, db, "event-partitions", partitions.Run)
-	// 良性事件到期仅进入独立结案复核；没有当前证据提案或审计拒绝时继续保留。0 关闭到期扫描。
-	if days := getenvInt("AUTO_CLOSE_BENIGN_DAYS", 7); days > 0 {
-		autoClose := &janitor.AutoClose{DB: client, Days: days, Interval: time.Hour, Review: closureReview}
-		go cluster.RunLeader(ctx, db, "auto-close-benign", autoClose.Run)
-	}
-	// 同一规则在同一主机上被人反复判误报，生成抑制草案交 AI 审计员评审；0 关闭
+	// 同一规则在同一主机上被人反复判误报，生成抑制草案交 AI 审计员评审；AI 反复研判良性的模式另出草案，只能由人批准；0 关闭
 	if minCount := getenvInt("FP_SUPPRESS_MIN_COUNT", 5); minCount > 0 {
 		stats := &fpstats.Stats{
 			DB: client, MinCount: minCount, MinRatio: getenvInt("FP_SUPPRESS_MIN_RATIO", 90),
@@ -354,6 +492,23 @@ func startAnalytics(ctx context.Context, db *sql.DB, client *ent.Client, rules s
 			Proposed: func(id uuid.UUID) { reviewer.Submit(ctx, id) },
 		}
 		go cluster.RunLeader(ctx, db, "fp-stats", stats.Run)
+	}
+	// 抑制生效后回头结案被它覆盖全部告警的未结案良性事件；0 关闭
+	if minutes := getenvInt("SUPPRESSION_RETRO_CLOSE_MINUTES", 10); minutes > 0 {
+		closer := &suppressclose.Closer{DB: client, Store: suppressions, Interval: time.Duration(minutes) * time.Minute}
+		go cluster.RunLeader(ctx, db, "suppression-retro-close", closer.Run)
+	}
+	// 退役资产未结事件兜底结案：补收历史遗留或退役与关联竞态窗口内产生的纯退役资产事件
+	go cluster.RunLeader(ctx, db, "asset-retire-close", (&assetretire.Closer{DB: client, Interval: time.Minute}).Run)
+	// 认证失败族事件确定性未得手核验：静默满 ATTEMPT_QUIET_HOURS（默认 6 小时，0 关闭）无同源成功且全属公网来源则按 closed 结案，并归并公网入口加固待办
+	if quietHours := getenvInt("ATTEMPT_QUIET_HOURS", attemptoutcome.DefaultQuietHours); quietHours > 0 {
+		attemptCloser := &attemptoutcome.Closer{
+			DB:          client,
+			SQL:         db,
+			QuietWindow: time.Duration(quietHours) * time.Hour,
+			Interval:    time.Duration(max(getenvInt("ATTEMPT_CHECK_SECONDS", 120), 10)) * time.Second,
+		}
+		go cluster.RunLeader(ctx, db, "attempt-outcome", attemptCloser.Run)
 	}
 }
 
@@ -388,14 +543,15 @@ func newAIConf(client *ent.Client, credentialVault *hostimport.Vault) *aiconf.St
 	return &aiconf.Store{DB: client, Vault: credentialVault, Default: aiconf.Config{
 		BaseURL: getenv("AI_BASE_URL", "http://localhost:11434/v1"), APIKey: os.Getenv("AI_API_KEY"),
 		Model: os.Getenv("AI_MODEL"), PiModel: os.Getenv("PI_MODEL"),
-		AbuseCHKey: os.Getenv("ABUSE_CH_AUTH_KEY"),
-		PTR:        getenv("IPINFO_PTR", "true") == "true", VTKey: os.Getenv("VT_API_KEY"), VTAlertMin: getenvInt("VT_ALERT_MIN_ENGINES", 3),
+		AbuseCHKey:    os.Getenv("ABUSE_CH_AUTH_KEY"),
+		ThreatBookKey: os.Getenv("THREATBOOK_API_KEY"),
+		PTR:           getenv("IPINFO_PTR", "true") == "true", VTKey: os.Getenv("VT_API_KEY"), VTAlertMin: getenvInt("VT_ALERT_MIN_ENGINES", 3),
 	}}
 }
 
 // newLLM 端点与模型按调用当时的控制台配置取，用量记在 feature 名下。
 func newLLM(client *ent.Client, conf func() aiconf.Config, feature string) *triage.LLM {
-	l := triage.NewLLM("", "", "", time.Duration(getenvInt("AI_TIMEOUT_SECONDS", 120))*time.Second)
+	l := triage.NewLLM("", "", "", time.Duration(getenvInt("AI_TIMEOUT_SECONDS", 300))*time.Second)
 	l.Endpoint = func() (string, string, string) { c := conf(); return c.BaseURL, c.Model, c.APIKey }
 	l.FallbackModels = func() string { return conf().FallbackModels }
 	l.FallbackEndpoints = func() []modelroute.Endpoint { return conf().Routes(false) }
@@ -404,7 +560,7 @@ func newLLM(client *ent.Client, conf func() aiconf.Config, feature string) *tria
 }
 
 // startAssetMap 资产图谱与攻击面，以及公网目的地址的背景信息补全。
-func startAssetMap(ctx context.Context, db *sql.DB, client *ent.Client, llmFor func(string) *triage.LLM, conf func() aiconf.Config) *assetmap.Engine {
+func startAssetMap(ctx context.Context, db *sql.DB, client *ent.Client, llmFor func(string) *triage.LLM, conf func() aiconf.Config) (*assetmap.Engine, *ipdb.DB) {
 	// 资产图谱与攻击面：物化清单与依赖边始终运行；配置了研判与标注模型才做 AI 标注
 	assetEngine := &assetmap.Engine{
 		DB: client, SQL: db,
@@ -413,7 +569,7 @@ func startAssetMap(ctx context.Context, db *sql.DB, client *ent.Client, llmFor f
 		Refresh:  time.Duration(getenvInt("ASSET_ANNOTATE_REFRESH_HOURS", 24)) * time.Hour,
 	}
 	// 标注是后台批量调用：关掉 GLM 隐式思考、限住输出，耗时才稳定（实测 pve1 默认模式波动到 120 秒超时）
-	assetEngine.LLM.NoThinking, assetEngine.LLM.MaxTokens = true, 2048
+	assetEngine.LLM.NoThinking, assetEngine.LLM.MaxTokens = true, triage.ShortReplyTokens
 	go cluster.RunLeader(ctx, db, "assetmap", assetEngine.Run)
 	// 公网目的地址的背景信息：离线归属库（IPDB_DIR，本地查）放了库就查；反向解析默认开；
 	// 配了 VirusTotal key 才查（会把外联的公网地址发给它）。开关与 key 每轮取。启动时先打开一次离线库，库缺失在日志里说明
@@ -426,28 +582,19 @@ func startAssetMap(ctx context.Context, db *sql.DB, client *ent.Client, llmFor f
 		HTTP: &http.Client{Timeout: 15 * time.Second},
 	}
 	go cluster.RunLeader(ctx, db, "ipinfo", ipEnricher.Run)
-	return assetEngine
+	return assetEngine, ipDB
 }
 
-// startTriage 研判引擎：AI 带只读调查工具逐个研判 incident
-func startTriage(ctx context.Context, db *sql.DB, client *ent.Client, rules sigma.Catalog, llmFor func(string) *triage.LLM, hub *response.Hub, allowlist []string) *triage.Engine {
-	triageEngine := &triage.Engine{
+// startTriage 研判引擎：AI 带只读调查工具逐个研判 incident。结论驱动的处置在自主响应引擎里（containment/verdict.go）
+func startTriage(ctx context.Context, db *sql.DB, client *ent.Client, rules sigma.Catalog, llmFor func(string) *triage.LLM) *triage.Engine {
+	return &triage.Engine{
 		DB:       client,
+		SQL:      db,
 		Rules:    rules,
 		LLM:      llmFor("triage"),
 		Interval: time.Duration(getenvInt("AI_INTERVAL_SECONDS", 30)) * time.Second,
 		Cooldown: time.Duration(getenvInt("AI_RETRIAGE_COOLDOWN_MINUTES", 30)) * time.Minute,
 	}
-	// 自动响应：显式开启才挂钩子，隔离真执行（仍受 RESPONSE_ENABLED 约束），白名单主机绝不自动隔离
-	if os.Getenv("AUTO_RESPONSE_ENABLED") == "true" {
-		triageEngine.OnVerdict = (&response.Auto{
-			Hub:            hub,
-			MinConfidence:  getenvInt("AUTO_RESPONSE_MIN_CONFIDENCE", 90),
-			Exempt:         hostSet(os.Getenv("AUTO_RESPONSE_EXEMPT")),
-			AllowEndpoints: allowlist,
-		}).React
-	}
-	return triageEngine
 }
 
 // startAuditChain 审计防篡改：有指令签名私钥才启用（链密钥由它派生，不在库里）。返回链密钥，没启用为 nil
@@ -469,34 +616,58 @@ func startAuditChain(ctx context.Context, db *sql.DB, client *ent.Client, hub *r
 	return key
 }
 
-// startContainment 自主响应：确定性信号命中后按角色与处置等级直接遏制，显式开启才运行，仍受 RESPONSE_ENABLED 约束
-func startContainment(ctx context.Context, db *sql.DB, client *ent.Client, hub *response.Hub, allowlist []string, llm *triage.LLM) *containment.Engine {
-	if os.Getenv("CONTAINMENT_ENABLED") != "true" {
+// startCustomRules 控制台自定义规则叠在规则目录之上；各节点都要加载，读库失败先只用规则目录
+func startCustomRules(ctx context.Context, client *ent.Client, base sigma.Catalog, interval time.Duration) (*sigma.Overlay, *customrule.Loader) {
+	overlay := &sigma.Overlay{Base: base}
+	loader := &customrule.Loader{DB: client, Rules: overlay}
+	if err := loader.Reload(ctx); err != nil {
+		slog.Error("读取自定义规则失败，先只用规则目录", "err", err)
+	}
+	go loader.Run(ctx, interval)
+	return overlay, loader
+}
+
+// startContainment 自主响应：确定性信号命中后按角色与处置等级直接遏制。开关与范围在控制台改，
+// CONTAINMENT_ENABLED / CONTAINMENT_SCOPE 设了就是锁定值；仍受 RESPONSE_ENABLED 约束
+func startContainment(ctx context.Context, db *sql.DB, client *ent.Client, hub *response.Hub, allowlist []string, llm *triage.LLM,
+	notify func(ctx context.Context, title, text, path string) error) (*containment.Engine, *containment.Store) {
+	store := &containment.Store{DB: client, EnvOn: os.Getenv("CONTAINMENT_ENABLED"), EnvScope: os.Getenv("CONTAINMENT_SCOPE")}
+	if err := store.Validate(); err != nil {
+		slog.Error("自主响应配置错误", "err", err)
+		os.Exit(1)
+	}
+	if !hub.Enabled {
+		if store.EnvOn == "true" {
+			slog.Warn("CONTAINMENT_ENABLED 需要 RESPONSE_ENABLED=true，自主响应不启动")
+		}
 		go cluster.RunLeader(ctx, db, "command-verification", func(ctx context.Context) {
 			response.RunAutoVerification(ctx, db, 30*time.Second)
 		})
-		return nil
-	}
-	if !hub.Enabled {
-		slog.Warn("CONTAINMENT_ENABLED 需要 RESPONSE_ENABLED=true，自主响应不启动")
-		return nil
-	}
-	scope := getenv("CONTAINMENT_SCOPE", containment.ScopeLab)
-	if scope != containment.ScopeLab && scope != containment.ScopeAll {
-		slog.Error("CONTAINMENT_SCOPE 只能是 lab 或 all", "value", scope)
-		os.Exit(1)
+		return nil, store
 	}
 	engine := &containment.Engine{
-		DB: client, SQL: db, Hub: hub, AllowEndpoints: allowlist, Scope: scope,
+		DB: client, SQL: db, Hub: hub, AllowEndpoints: allowlist, Config: store,
+		TTL:        time.Duration(getenvInt("CONTAINMENT_TTL_HOURS", 24)) * time.Hour,
+		MaxPerHour: getenvInt("CONTAINMENT_MAX_PER_HOUR", 10),
+		Interval:   5 * time.Second,
+		LLM:        llm,
+		// 研判结论：恶意且高置信度默认自动处置（AUTO_RESPONSE_ENABLED=false 改为全部等批准），可疑的提出处置等批准
+		Verdicts: containment.VerdictPolicy{
+			Auto:              os.Getenv("AUTO_RESPONSE_ENABLED") != "false",
+			AutoConfidence:    getenvInt("AUTO_RESPONSE_MIN_CONFIDENCE", 90),
+			ProposeConfidence: getenvInt("RESPONSE_PROPOSE_MIN_CONFIDENCE", 70),
+			ProposalTTL:       time.Duration(getenvInt("RESPONSE_PROPOSAL_TTL_HOURS", 1)) * time.Hour,
+			Exempt:            hostSet(os.Getenv("AUTO_RESPONSE_EXEMPT")),
+		},
+		Notify: notify,
+		// SSO 账号停用：配了 Authentik 处置令牌才有；AUTHENTIK_PROTECTED 里的账号与超级管理员、服务账号永远不停用
+		SSO: authentikAccounts(),
+		// 边界网关：公网地址的封锁在这些主机上一并执行（逗号分隔的主机名，不配就不启用）
 		RequireBlockApproval: true,
-		TTL:                  time.Duration(getenvInt("CONTAINMENT_TTL_HOURS", 24)) * time.Hour,
-		MaxPerHour:           getenvInt("CONTAINMENT_MAX_PER_HOUR", 10),
-		Interval:             5 * time.Second,
-		LLM:                  llm,
+		EdgeHosts:            strings.FieldsFunc(os.Getenv("CONTAINMENT_EDGE_HOSTS"), func(r rune) bool { return r == ',' || r == ' ' }),
 	}
-	slog.Info("自主响应已开启", "scope", scope, "ttl", engine.TTL, "maxPerHour", engine.MaxPerHour)
 	go cluster.RunLeader(ctx, db, "containment", engine.Run)
-	return engine
+	return engine, store
 }
 
 // startNotify 推送目标以控制台保存的为准，环境变量只是首次部署的默认值
@@ -514,6 +685,9 @@ func startNotify(ctx context.Context, db *sql.DB, client *ent.Client, rules sigm
 		Interval:   time.Duration(getenvInt("WEBHOOK_INTERVAL_SECONDS", 30)) * time.Second,
 		WaitTriage: waitTriage,
 		Rules:      rules,
+		// 等研判结论的上限跟着模型超时走：调大 AI_TIMEOUT_SECONDS 的部署不用再记着改这个
+		MaxTriageWait: time.Duration(getenvInt("NOTIFY_TRIAGE_WAIT_MINUTES",
+			max(30, 2*getenvInt("AI_TIMEOUT_SECONDS", 300)/60))) * time.Minute,
 	}
 	go cluster.RunLeader(ctx, db, "notify", notifier.Run)
 	return notifySettings, webhook
@@ -619,21 +793,87 @@ func startEventBus(ctx context.Context, db *sql.DB, rules sigma.Catalog, tempora
 	return queued, router
 }
 
+// authentikAPI Authentik 处置用的客户端：实例地址与最小权限令牌都配了才有（查看事件、查看与修改用户）
+func authentikAPI() *authentik.Client {
+	base, token := os.Getenv("AUTHENTIK_URL"), os.Getenv("AUTHENTIK_RESPONSE_TOKEN")
+	if base == "" || token == "" || !strings.HasPrefix(base, "https://") {
+		return nil
+	}
+	return &authentik.Client{BaseURL: base, Token: token}
+}
+
+func authentikAccounts() containment.SSOAccounts {
+	api := authentikAPI()
+	if api == nil {
+		return nil
+	}
+	return &authentik.Accounts{API: api, Protected: hostSet(os.Getenv("AUTHENTIK_PROTECTED"))}
+}
+
+// startAuthentik 把 SSO 登录事件接进检测管线：挂在运行 Authentik 的资产（AUTHENTIK_ASSET）上
+func startAuthentik(ctx context.Context, db *sql.DB, client *ent.Client, events eventbus.Bus) {
+	api, host := authentikAPI(), os.Getenv("AUTHENTIK_ASSET")
+	if api == nil || host == "" {
+		return
+	}
+	if events == nil {
+		slog.Warn("Authentik 登录事件需要事件总线（NATS），不接入")
+		return
+	}
+	p := &authentik.Poller{API: api, DB: client, SQL: db, Events: events, Host: host, Interval: 30 * time.Second}
+	go cluster.RunLeader(ctx, db, "authentik-events", p.Run)
+}
+
+// startMaintenance 夜间维护：配了 MAINTENANCE_WINDOW（如 02:00-05:00）才启用，见 internal/maintenance
+func startMaintenance(ctx context.Context, db *sql.DB, client *ent.Client, hub *response.Hub, notify func(ctx context.Context, title, text, path string) error) {
+	window := os.Getenv("MAINTENANCE_WINDOW")
+	if window == "" {
+		return
+	}
+	if !hub.Enabled {
+		slog.Warn("夜间维护需要 RESPONSE_ENABLED=true，不启动")
+		return
+	}
+	start, end, err := maintenance.ParseWindow(window)
+	if err != nil {
+		slog.Error("夜间维护配置错误", "err", err)
+		os.Exit(1)
+	}
+	loc, err := time.LoadLocation(getenv("MAINTENANCE_TZ", "Asia/Shanghai"))
+	if err != nil {
+		slog.Error("夜间维护时区错误", "err", err)
+		os.Exit(1)
+	}
+	cfg := maintenance.Config{Start: start, End: end, Location: loc, Exclude: hostSet(os.Getenv("MAINTENANCE_EXCLUDE"))}
+	// 重启平台节点前交出数据库主节点：配了 Patroni 管理密码才做，否则主节点直接重启会让平台中断几分钟
+	if pw := os.Getenv("PATRONI_RESTAPI_PASSWORD"); pw != "" {
+		cfg.Patroni = &maintenance.Patroni{Port: 8008, User: getenv("MAINTENANCE_PATRONI_USER", "patroni-admin"), Password: pw}
+	} else {
+		slog.Warn("未配置 PATRONI_RESTAPI_PASSWORD，夜间维护重启平台节点前不会交出数据库主节点")
+	}
+	r := &maintenance.Runner{DB: client, SQL: db, Hub: hub, Notify: notify, Config: cfg}
+	go cluster.RunLeader(ctx, db, "maintenance", r.Run)
+}
+
 // startSyslog syslog 接入，与采集端共用同一事件管道。
-func startSyslog(ctx context.Context, client *ent.Client, rules sigma.Catalog, dedupWindow time.Duration, suppressions *suppress.Store, intelStore *intel.Store, events eventbus.Bus) {
-	go (&syslog.Server{
-		DB:          client,
-		Rules:       rules,
-		Addr:        os.Getenv("SYSLOG_ADDR"),
-		DedupWindow: dedupWindow,
-		Suppress:    suppressions,
-		Intel:       intelStore,
-		Events:      events,
-	}).Run(ctx)
+func startSyslog(ctx context.Context, client *ent.Client, events eventbus.Bus) *syslog.Server {
+	relays, err := syslog.ParseRelays(os.Getenv("SYSLOG_TRUSTED_RELAYS"))
+	if err != nil {
+		slog.Error("SYSLOG_TRUSTED_RELAYS 无效，应为逗号分隔的 IP 或 CIDR", "err", err)
+		os.Exit(1)
+	}
+	receiver := &syslog.Server{
+		DB:            client,
+		Addr:          os.Getenv("SYSLOG_ADDR"),
+		Events:        events,
+		TrustedRelays: relays,
+	}
+	go receiver.Run(ctx)
+	return receiver
 }
 
 // startGRPC 监听 agent 与 sensor 接入，返回 gRPC 服务与采集端安装包目录。
-func startGRPC(db *sql.DB, client *ent.Client, rules sigma.Catalog, dedupWindow time.Duration, hub *response.Hub, suppressions *suppress.Store, intelStore *intel.Store, events eventbus.Bus) (*grpc.Server, enroll.Dists) {
+func startGRPC(db *sql.DB, client *ent.Client, hub *response.Hub, suppressions *suppress.Store, events eventbus.Bus, sshKeysSvc *sshkeys.Service) (*grpc.Server, enroll.Dists) {
 	grpcAddr := getenv("GRPC_ADDR", ":8081")
 	lis, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
@@ -656,21 +896,15 @@ func startGRPC(db *sql.DB, client *ent.Client, rules sigma.Catalog, dedupWindow 
 	pb.RegisterAgentServiceServer(grpcServer, &grpcsvc.Server{
 		DB:          client,
 		SQL:         db,
-		Rules:       rules,
-		DedupWindow: dedupWindow,
 		Hub:         hub,
 		Suppress:    suppressions,
-		Intel:       intelStore,
 		Events:      events,
 		Dist:        dists.Agent,
 		AutoUpgrade: autoUpgrade,
+		SSHKeys:     sshKeysSvc,
 	})
 	pb.RegisterSensorServiceServer(grpcServer, &grpcsvc.SensorServer{
 		DB:          client,
-		Rules:       rules,
-		DedupWindow: dedupWindow,
-		Suppress:    suppressions,
-		Intel:       intelStore,
 		Events:      events,
 		Dist:        dists.Sensor,
 		AutoUpgrade: autoUpgrade,
@@ -727,17 +961,34 @@ func newPiRuntime() piruntime.Runtime {
 // startChat Pi 会话服务，并恢复上次退出时未完成的会话。
 func startChat(ctx context.Context, db *sql.DB, client *ent.Client, rules sigma.Catalog, hub *response.Hub, webhook *notify.Webhook, conf func() aiconf.Config, queryRoles *queryrole.Provisioner, suppressionReviewer *suppressreview.Reviewer) *agentchat.Service {
 	piRuntime := newPiRuntime()
+	// 与 runner 的取值范围一致；配错直接退出，不等到每轮会话才报错
+	maxTokens := getenvInt("PI_MAX_OUTPUT_TOKENS", 32768)
+	if raw := os.Getenv("PI_MAX_OUTPUT_TOKENS"); raw != "" && raw != strconv.Itoa(maxTokens) || maxTokens < 1 || maxTokens > 65536 {
+		slog.Error("PI_MAX_OUTPUT_TOKENS 须是 1–65536 的整数")
+		os.Exit(1)
+	}
+	contextWindow := getenvInt("PI_CONTEXT_WINDOW", 0)
+	if raw := os.Getenv("PI_CONTEXT_WINDOW"); raw != "" && raw != strconv.Itoa(contextWindow) || contextWindow != 0 && (contextWindow < 16384 || contextWindow > 4194304) {
+		slog.Error("PI_CONTEXT_WINDOW 须是 0（默认）或 16384–4194304 的整数")
+		os.Exit(1)
+	}
 	chat := &agentchat.Service{Base: ctx, Rules: rules, Timeout: time.Duration(getenvInt("PI_TIMEOUT_SECONDS", 14400)) * time.Second, DB: client, SQL: db, Gate: &commandgate.Gate{DB: client, Hub: hub, ApprovalTimeout: time.Duration(getenvInt("PI_APPROVAL_TIMEOUT_SECONDS", 600)) * time.Second, Notify: feishuapproval.ApprovalNotifier(client, webhook.Send)},
 		Runtime: piRuntime, Sandboxed: piRuntime.Sandboxed(),
 		FallbackModels:    func() string { return conf().FallbackModels },
 		FallbackEndpoints: func() []modelroute.Endpoint { return conf().Routes(true) },
 		AI:                func() (string, string, string) { c := conf(); return c.BaseURL, c.APIKey, c.PiModel }, Query: queryRoles,
-		GroupDailyTokens: getenvInt("PI_GROUP_DAILY_TOKENS", 0), MaxTurns: getenvInt("PI_MAX_TURNS", 500),
+		GroupDailyTokens: getenvInt("PI_GROUP_DAILY_TOKENS", 0), MaxTurns: getenvInt("PI_MAX_TURNS", 500), MaxTokens: maxTokens, ContextWindow: contextWindow,
 		// 长会话折叠较早的工具结果与思考过程再发给模型，库里与界面仍是原文
 		FoldAbove: getenvInt("PI_HISTORY_FOLD_KB", 64) * 1024}
-	// AI 发起的待批准命令由 AI 审计员当场评审（同一个推理端点、会话自己的模型），不再阻塞等人
-	reviewer := &commandreview.Reviewer{DB: client, OnUsage: aiconf.Recorder(client, "review"),
-		Endpoint: func() (string, string) { c := conf(); return c.BaseURL, c.APIKey }}
+	// AI 发起的待批准命令由 AI 审计员当场评审（会话模型自动匹配回退端点），不再阻塞等人
+	reviewer := &commandreview.Reviewer{
+		DB:                client,
+		OnUsage:           aiconf.Recorder(client, "review"),
+		Endpoint:          func() (string, string) { c := conf(); return c.BaseURL, c.APIKey },
+		FallbackModels:    func() string { return conf().FallbackModels },
+		FallbackEndpoints: func() []modelroute.Endpoint { return conf().Routes(true) },
+		Timeout:           time.Duration(max(1, getenvInt("AI_TIMEOUT_SECONDS", 120))) * time.Second,
+	}
 	chat.Gate.Reviewer = reviewer.Review
 	// 抑制草案同样当场评审，审计员把结论和理由交回给提议的会话
 	chat.ReviewSuppression = suppressionReviewer.Review
@@ -872,8 +1123,8 @@ func registerHostRoutes(ctx context.Context, routes *http.ServeMux, db *sql.DB, 
 }
 
 // registerSettingsRoutes 诱饵部署、系统设置、情报订阅与接入令牌接口。
-func registerSettingsRoutes(routes *http.ServeMux, db *sql.DB, client *ent.Client, credentialVault *hostimport.Vault, notifySettings *notify.Settings, webhook *notify.Webhook, aiConf *aiconf.Store, intelFeeds *intel.Feeds, enrollSvc *enroll.Service, dists enroll.Dists) {
-	routes.Handle("/api/decoy-install/", api.DecoyInstalls(&hostimport.Service{DB: client, Vault: credentialVault}, api.DecoyInstallConfig{Enabled: getenv("DECOY_SSH_ENABLED", "false") == "true", PublicURL: os.Getenv("ENROLL_PUBLIC_URL"), DistDir: os.Getenv("DECOY_DIST_DIR")}))
+func registerSettingsRoutes(routes *http.ServeMux, db *sql.DB, client *ent.Client, credentialVault *hostimport.Vault, notifySettings *notify.Settings, webhook *notify.Webhook, aiConf *aiconf.Store, intelFeeds *intel.Feeds, enrollSvc *enroll.Service, dists enroll.Dists, deceptionStore *decoy.Store) {
+	routes.Handle("/api/decoy-install/", api.DecoyInstalls(&hostimport.Service{DB: client, Vault: credentialVault}, api.DecoyInstallConfig{Store: deceptionStore, PublicURL: os.Getenv("ENROLL_PUBLIC_URL"), DistDir: os.Getenv("DECOY_DIST_DIR")}))
 	routes.Handle("/api/settings/", api.Settings(client, notifySettings, webhook, aiConf, db))
 	routes.Handle("/api/intel/feeds", api.IntelFeeds(client, intelFeeds))
 	routes.Handle("/api/intel/feeds/", api.IntelFeeds(client, intelFeeds))
@@ -888,7 +1139,7 @@ func registerSettingsRoutes(routes *http.ServeMux, db *sql.DB, client *ent.Clien
 func registerAIRoutes(routes *http.ServeMux, client *ent.Client, conn *sql.DB, llmFor func(string) *triage.LLM, assetEngine *assetmap.Engine) {
 	// 日志检索里的「问 AI」：交互式调用，同样关掉隐式思考、限住输出，等得起
 	explainLLM := llmFor("explain")
-	explainLLM.NoThinking, explainLLM.MaxTokens = true, 1500
+	explainLLM.NoThinking, explainLLM.MaxTokens = true, triage.ShortReplyTokens
 	eventAI := api.EventAI(client, conn, explainLLM)
 	for _, path := range api.EventAIPaths {
 		routes.Handle(path, eventAI)
@@ -897,10 +1148,14 @@ func registerAIRoutes(routes *http.ServeMux, client *ent.Client, conn *sql.DB, l
 	for _, path := range api.AssetMapPaths {
 		routes.Handle(path, assetMap)
 	}
+	contacts := api.Contacts(client)
+	for _, path := range api.ContactPaths {
+		routes.Handle(path, contacts)
+	}
 }
 
 // publicMux 外层路由：指标、健康检查与免登录的接入端点，其余交给需登录的 app。
-func publicMux(app http.Handler, db *sql.DB, client *ent.Client, registry *prometheus.Registry, enrollSvc *enroll.Service, dists enroll.Dists, events eventbus.Bus) *http.ServeMux {
+func publicMux(app http.Handler, db *sql.DB, client *ent.Client, registry *prometheus.Registry, enrollSvc *enroll.Service, dists enroll.Dists, events eventbus.Bus, notify func(ctx context.Context, title, body, path string) error, deceptionStore *decoy.Store) *http.ServeMux {
 	mux := http.NewServeMux()
 	// 集成 API 的闸门是控制台里由全局管理员启用的集成与签发的 Token，不再另设全局开关；
 	// 游标密钥由 HOST_CREDENTIAL_KEY 派生，没配主密钥时集成 API 返回 503
@@ -912,7 +1167,10 @@ func publicMux(app http.Handler, db *sql.DB, client *ent.Client, registry *prome
 			os.Exit(1)
 		}
 	}
-	integrationAPI := &integration.Service{DB: client, CursorKey: cursorKey,
+	integrationAPI := &integration.Service{DB: client, CursorKey: cursorKey, Notify: notify,
+		Flows: func(ctx context.Context, origin flowinput.Origin, event flowinput.Event) error {
+			return events.Publish(ctx, ingest.FlowEnvelope(origin, event))
+		},
 		Suricata: func(ctx context.Context, origin suricata.Origin, event suricata.Event) error {
 			return events.Publish(ctx, ingest.SuricataEnvelope(origin, event))
 		}}
@@ -920,8 +1178,8 @@ func publicMux(app http.Handler, db *sql.DB, client *ent.Client, registry *prome
 	mux.Handle("/metrics", telemetry.Handler(registry))
 	// 接入端点免登录：安装脚本与二进制公开，注册靠令牌
 	mux.Handle("/api/enroll/", enrollSvc.Public(dists))
-	mux.Handle("/api/decoy-runtime/", api.DecoyRuntime(client))
-	mux.Handle("/api/deception-runtime/", api.DeceptionRuntime(client))
+	mux.Handle("/api/decoy-runtime/", api.GateDeception(deceptionStore, http.StatusForbidden, api.DecoyRuntime(client)))
+	mux.Handle("/api/deception-runtime/", api.GateDeception(deceptionStore, http.StatusForbidden, api.DeceptionRuntime(client)))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		if err := db.PingContext(r.Context()); err != nil || !events.Ready() {
@@ -987,7 +1245,15 @@ func configureLogging() {
 // 否则 agent 隔离后收不到解除指令，只能人工上机处理。
 func isolationAllowlist() []string {
 	if v := os.Getenv("ISOLATION_ALLOW"); v != "" {
-		return strings.Split(v, ",")
+		var out []string
+		for _, item := range strings.Split(v, ",") {
+			if item = strings.TrimSpace(item); item != "" {
+				out = append(out, item)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
 	}
 	slog.Warn("未配置 ISOLATION_ALLOW，主机隔离将被 agent 拒绝执行")
 	return nil
@@ -1016,6 +1282,19 @@ func getenvInt(key string, def int) int {
 		return v
 	}
 	return def
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		slog.Warn("环境变量时长无效，使用默认值", "key", key, "value", raw, "default", def)
+		return def
+	}
+	return d
 }
 
 // startIntegrationDelivery 有 HOST_CREDENTIAL_KEY 才能解开签名密钥、投递出站消息；

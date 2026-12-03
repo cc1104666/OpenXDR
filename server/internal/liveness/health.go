@@ -29,7 +29,7 @@ const clockSkewThreshold = time.Minute
 var capabilityNames = map[string]string{
 	"process": "进程采集", "files": "文件监控", "network": "网络采集", "dns": "DNS 采集", "auth": "登录采集",
 	"inventory": "资产清单", "local-accounts": "本地账号清单", "persist": "持久化点监控", "kmod": "内核模块监控",
-	"powershell": "PowerShell 脚本块", "software": "软件清单",
+	"powershell": "PowerShell 脚本块", "software": "软件清单", "ssh-keys": "SSH 授权钥匙盘点",
 }
 
 type healthSnapshot struct {
@@ -107,7 +107,7 @@ func signature(ps []problem) string {
 
 func (w *Watcher) sweepHealth(ctx context.Context, now time.Time) error {
 	assets, err := w.DB.Asset.Query().
-		Where(asset.AgentIDNotNil(), asset.SilentSinceIsNil(), asset.CollectorHealthNotNil()).
+		Where(asset.AgentIDNotNil(), asset.RetiredAtIsNil(), asset.ParkedAtIsNil(), asset.SilentSinceIsNil(), asset.CollectorHealthNotNil()).
 		Order(ent.Asc(asset.FieldHostname)).All(ctx)
 	if err != nil {
 		return err
@@ -245,7 +245,7 @@ func sensorProblems(raw []byte, now time.Time) []problem {
 
 // sweepSensorHealth 探针状态与 agent 采集状态走同一条「主机采集异常」通知，签名分开记。
 func (w *Watcher) sweepSensorHealth(ctx context.Context, now time.Time) error {
-	assets, err := w.DB.Asset.Query().Where(asset.SensorHealthNotNil()).
+	assets, err := w.DB.Asset.Query().Where(asset.RetiredAtIsNil(), asset.ParkedAtIsNil(), asset.SensorHealthNotNil()).
 		Order(ent.Asc(asset.FieldHostname)).All(ctx)
 	if err != nil {
 		return err

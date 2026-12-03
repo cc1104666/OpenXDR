@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"openxdr/server/internal/authevents"
 	"openxdr/server/internal/automation"
 	"openxdr/server/internal/cmdorigin"
 	"openxdr/server/internal/eventarchive"
@@ -18,6 +19,7 @@ import (
 	"openxdr/server/internal/identity"
 	"openxdr/server/internal/intel"
 	"openxdr/server/internal/sigma"
+	"openxdr/server/internal/sshkeys"
 	"openxdr/server/internal/suppress"
 	"openxdr/server/internal/temporal"
 )
@@ -76,6 +78,9 @@ ALTER TABLE lateral_evidence ADD COLUMN IF NOT EXISTS src_ip text;`)
 	if err := identity.EnsureSchema(ctx, db); err != nil {
 		return err
 	}
+	if err := authevents.EnsureSchema(ctx, db); err != nil {
+		return err
+	}
 	return graphqueue.EnsureSchema(ctx, db)
 }
 
@@ -123,6 +128,10 @@ func (p *Processor) ProcessBatch(ctx context.Context, events []Envelope) (err er
 	results := make([]result, len(events))
 	for i, e := range events {
 		started := time.Now()
+		e, err = flowAsset(ctx, tx, e)
+		if err != nil {
+			return err
+		}
 		envelopes, external, err := suricataHit(ctx, tx, e)
 		if err != nil {
 			return err
@@ -211,11 +220,19 @@ ON CONFLICT DO NOTHING`, e.ID, e.Timestamp, e.ClassUID, e.Source,
 		return false, 0, nil, err
 	}
 
+	if (e.ClassUID == 3002 || e.ClassUID == 100001) && e.AssetID != nil && *e.AssetID != uuid.Nil {
+		if err := authevents.Record(ctx, tx, e.ID, *e.AssetID, e.Timestamp, e.ClassUID, e.Source, e.AssetOS, e.Username, e.Raw); err != nil {
+			return false, 0, nil, err
+		}
+	}
 	if e.Source == "agent" && e.ClassUID == 3002 && e.AssetID != nil {
 		if err := identity.ObserveWindows(ctx, tx, e.ID); err != nil {
 			return false, 0, nil, err
 		}
 		if err := identity.ObserveLinuxLogin(ctx, tx, e.ID); err != nil {
+			return false, 0, nil, err
+		}
+		if err := sshkeys.RecordLogin(ctx, tx, *e.AssetID, e.Raw, e.Timestamp); err != nil {
 			return false, 0, nil, err
 		}
 	}
@@ -232,6 +249,9 @@ ON CONFLICT DO NOTHING`, e.ID, e.Timestamp, e.ClassUID, e.Source,
 	var baseHits []*sigma.Rule
 	if snapshot != nil {
 		baseHits = snapshot.EvaluateBase(e.ClassUID, e.AssetOS, raw)
+		if overlay, ok := p.Rules.(*sigma.Overlay); ok {
+			baseHits = append(baseHits, overlay.EvaluateCustom(e.ClassUID, e.AssetOS, raw)...)
+		}
 	} else {
 		baseHits = p.Rules.Evaluate(e.ClassUID, e.AssetOS, raw)
 	}
@@ -263,10 +283,14 @@ ON CONFLICT DO NOTHING`, e.ID, e.Timestamp, e.ClassUID, e.Source,
 			from.healthcheck = automation.Healthcheck(raw)
 		}
 	}
+	var lineage []map[string]any
+	if len(hits) > 0 && e.ClassUID == 1007 && p.Suppress != nil && p.Suppress.NeedsLineage() {
+		lineage = suppress.ResolveLineage(ctx, tx, e.AssetID, e.ParentProcessGUID, e.Timestamp, raw)
+	}
 	// alerted 这条事件产出了进关联的告警（来源已知的不算），内部横向喷洒据此认「被告警命中的入站」
 	alerted := false
 	for _, hit := range hits {
-		if p.Suppress.Suppressed(hit.RuleID, e.AssetID, raw, e.Timestamp) {
+		if p.Suppress.SuppressedWithLineage(hit.RuleID, e.AssetID, raw, lineage, e.Timestamp) {
 			continue
 		}
 		hitFrom := from
@@ -326,8 +350,9 @@ type origin struct {
 //
 // Suricata 派生的信封与原事件同一时间戳，按外层事件算即可。之后各写入点再取同日锁是幂等的。
 func (p *Processor) lockReferenceDays(ctx context.Context, tx *sql.Tx, events []Envelope, snapshot *temporal.Snapshot) error {
-	var window time.Duration
-	if snapshot != nil {
+	// authSequence 对迟到登录失败固定向后回看 10 分钟，锁日窗口须至少覆盖它以保持全局升序锁序
+	window := 10 * time.Minute
+	if snapshot != nil && snapshot.MaxWindow() > window {
 		window = snapshot.MaxWindow()
 	}
 	ts := make([]time.Time, 0, 3*len(events))
@@ -359,15 +384,30 @@ func (p *Processor) upsertAlert(ctx context.Context, tx *sql.Tx, e Envelope, hit
 	}
 	var alertID uuid.UUID
 	var first time.Time
-	err := tx.QueryRowContext(ctx, `SELECT alert_id, first_ts FROM alert_dedup_state WHERE fingerprint=$1`, fingerprint).
-		Scan(&alertID, &first)
+	var incStatus string
+	err := tx.QueryRowContext(ctx, `SELECT d.alert_id, d.first_ts, COALESCE(i.status, '')
+FROM alert_dedup_state d
+LEFT JOIN alerts a ON a.id = d.alert_id
+LEFT JOIN incidents i ON i.id = a.incident_id
+WHERE d.fingerprint=$1`, fingerprint).
+		Scan(&alertID, &first, &incStatus)
 	// 内部横向喷洒按自己的回看窗口去重：一轮喷洒常常持续几十分钟，不按通用窗口切成多条
 	window := p.DedupWindow
 	if hit.RuleID == sigma.RuleLateralSpray {
 		window = SprayWindow
 	}
-	if err == nil && !e.Timestamp.Before(first) && e.Timestamp.Sub(first) < window {
+	// 原告警所在事件已结案（closed / false_positive）时打破去重，建新告警重新进关联与研判，不把新命中折叠进已结案事件
+	if err == nil && incStatus != "closed" && incStatus != "false_positive" && !e.Timestamp.Before(first) && e.Timestamp.Sub(first) < window {
 		if _, err := tx.ExecContext(ctx, `UPDATE alerts SET count=count+1, last_ts=GREATEST(COALESCE(last_ts,ts),$2) WHERE id=$1`, alertID, e.Timestamp); err != nil {
+			return false, err
+		}
+		// 指纹只到规则加主机，研判之后并进来的命中可能是研判没看过的另一条命令：
+		// 记成新证据让研判重看，不然事件既不重研判、也进不了良性结案，就此挂住（同 dedup.Deduper.Flush）
+		// 首次研判进行中（还是 open）并进来的命中同样要记：研判落库的 triaged_at 是开始时刻，晚到的命中它没看过
+		if _, err := tx.ExecContext(ctx, `UPDATE incidents i SET evidence_at=now(), closure_proposal=NULL FROM alerts a
+WHERE a.id=$1 AND i.id=a.incident_id AND (
+  i.status='triaged' AND i.triaged_at<$2 AND (i.evidence_at IS NULL OR i.evidence_at<=i.triaged_at) OR
+  i.status='open' AND i.triage_started_at IS NOT NULL AND (i.evidence_at IS NULL OR i.evidence_at<i.triage_started_at))`, alertID, e.Timestamp); err != nil {
 			return false, err
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE alert_dedup_state SET last_ts=GREATEST(last_ts,$2) WHERE fingerprint=$1`, fingerprint, e.Timestamp)

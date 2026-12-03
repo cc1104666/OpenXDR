@@ -1,15 +1,16 @@
-import { EditOutlined, LockOutlined, ReloadOutlined, UnlockOutlined } from '@ant-design/icons'
+import { ContactsOutlined, EditOutlined, LockOutlined, ReloadOutlined, UnlockOutlined } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   App, Alert, Button, Descriptions, Empty, Flex, Form, Input, Modal, Rate, Select, Skeleton, Space, Table, Tag, Tooltip, Typography, theme,
 } from 'antd'
 import { useState } from 'react'
 import {
-  assignAssetZone, fetchAssetProfile, fetchZones, requestAnnotate, saveAssetProfile,
-  type AssetProfile, type ExposureLevel, type Listener, type PeerStat, type ProfileEdit, type ZoneKind, type ZoneRef,
+  assignAssetZone, fetchAssetProfile, fetchContacts, fetchZones, requestAnnotate, saveAssetMetadata, saveAssetProfile,
+  type AssetMetadataEdit, type AssetProfile, type ExposureLevel, type Listener, type PeerStat, type ProfileEdit, type ZoneKind, type ZoneRef,
 } from '../api'
 import { useI18n, type MsgKey } from '../i18n'
 import { Ago } from './Ago'
+import { ContactsDrawer } from './ContactsDrawer'
 import { LoadError } from './LoadError'
 import { PublicDestList } from './PublicDests'
 import { errText, fmtTime } from './format'
@@ -143,10 +144,13 @@ export function AssetProfileView({ assetId, hostname, groupId, canEdit, isGroupA
   const { message } = App.useApp()
   const client = useQueryClient()
   const [editing, setEditing] = useState(false)
+  const [managingContacts, setManagingContacts] = useState(false)
   const [busy, setBusy] = useState(false)
   const [showLocal, setShowLocal] = useState(false)
   const profile = useQuery({ queryKey: ['assetProfile', assetId], queryFn: () => fetchAssetProfile(assetId) })
-  const zones = useQuery({ queryKey: ['zones', groupId], queryFn: () => fetchZones(groupId!), enabled: !!groupId && isGroupAdmin })
+  const assetGroupId = profile.data ? (profile.data.groupId ?? null) : (groupId ?? null)
+  const zones = useQuery({ queryKey: ['zones', assetGroupId], queryFn: () => fetchZones(assetGroupId!), enabled: !!assetGroupId && isGroupAdmin })
+  const contacts = useQuery({ queryKey: ['contacts', assetGroupId], queryFn: () => fetchContacts(assetGroupId!), enabled: !!assetGroupId && canEdit })
 
   if (profile.isPending) return <Skeleton active />
   if (profile.isError) return <LoadError error={profile.error} onRetry={() => profile.refetch()} />
@@ -159,6 +163,7 @@ export function AssetProfileView({ assetId, hostname, groupId, canEdit, isGroupA
       await fn()
       if (ok) message.success(ok)
       await client.invalidateQueries({ queryKey: ['assetProfile', assetId] })
+      client.invalidateQueries({ queryKey: ['assets'] })
       client.invalidateQueries({ queryKey: ['assetMap'] })
       client.invalidateQueries({ queryKey: ['attackSurface'] })
       return true
@@ -178,9 +183,9 @@ export function AssetProfileView({ assetId, hostname, groupId, canEdit, isGroupA
 
   return (
     <Space orientation="vertical" size={20} style={{ width: '100%' }}>
-      {/* 说明文字可以折行，按钮固定在右侧，卡片窄时不被挤到下一行 */}
-      <Flex justify="space-between" align="center" gap={8} className="cmd-item">
-        <div style={{ minWidth: 0 }}>{annotation}</div>
+      {/* 窄边栏里放不下一行：按钮整体换到下一行，别把时间拆成三行 */}
+      <Flex justify="space-between" align="center" gap={8} wrap className="cmd-item">
+        <div style={{ whiteSpace: 'nowrap' }}>{annotation}</div>
         {canEdit && (
           <Space size={6} style={{ flex: 'none' }}>
             <Button size="small" icon={<EditOutlined />} onClick={() => setEditing(true)}>{t('editProfile')}</Button>
@@ -207,6 +212,55 @@ export function AssetProfileView({ assetId, hostname, groupId, canEdit, isGroupA
           </Space>
         </Descriptions.Item>
         <Descriptions.Item label={t('exposureLabel')}><ExposureTag level={p.exposure} /></Descriptions.Item>
+        <Descriptions.Item label={t('assetOwner')}>
+          <Space orientation="vertical" size={2} style={{ width: '100%' }}>
+            <Space size={6} wrap>
+              {canEdit && assetGroupId ? (
+                <Select
+                  size="small"
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  style={{ minWidth: 160 }}
+                  loading={contacts.isPending}
+                  disabled={busy}
+                  placeholder={t('assetOwnerUnassigned')}
+                  value={p.ownerContact?.id ?? undefined}
+                  onChange={v => run(() => saveAssetMetadata(assetId, { ownerContactId: v ?? '' }).then(() => undefined), t('saved'))}
+                  options={(contacts.data ?? []).map(c => ({ value: c.id, label: c.org ? `${c.name} (${c.org})` : c.name }))}
+                />
+              ) : (
+                p.ownerContact ? (
+                  <Space size={4}>
+                    <Typography.Text strong>{p.ownerContact.name}</Typography.Text>
+                    {p.ownerContact.org && <Typography.Text type="secondary">({p.ownerContact.org})</Typography.Text>}
+                  </Space>
+                ) : '-'
+              )}
+              {isGroupAdmin && assetGroupId && (
+                <Tooltip title={t('contactsTitle')}>
+                  <Button size="small" type="text" icon={<ContactsOutlined />} onClick={() => setManagingContacts(true)} />
+                </Tooltip>
+              )}
+            </Space>
+            {p.ownerContact && (p.ownerContact.email || p.ownerContact.phone) && (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {[p.ownerContact.email, p.ownerContact.phone].filter(Boolean).join(' · ')}
+              </Typography.Text>
+            )}
+          </Space>
+        </Descriptions.Item>
+        <Descriptions.Item label={t('assetLocation')}>
+          {p.location ? p.location : p.cloud?.region ? (
+            <Space size={4}>
+              <Typography.Text type="secondary">{p.cloud.region}</Typography.Text>
+              <Tag>{t('locationFromCloud')}</Tag>
+            </Space>
+          ) : '-'}
+        </Descriptions.Item>
+        <Descriptions.Item label={t('assetNotes')}>
+          {p.notes ? <Typography.Text style={{ whiteSpace: 'pre-wrap' }}>{p.notes}</Typography.Text> : '-'}
+        </Descriptions.Item>
         {p.cloud && (
           <Descriptions.Item label={t('cloudLabel')}>
             {[CLOUD_KEY[p.cloud.provider] ? t(CLOUD_KEY[p.cloud.provider]) : p.cloud.provider, p.cloud.region, p.cloud.instanceId, p.cloud.publicIp].filter(Boolean).join(' · ')}
@@ -219,13 +273,14 @@ export function AssetProfileView({ assetId, hostname, groupId, canEdit, isGroupA
         {!p.inventoryAt ? <Alert type="info" showIcon style={{ marginTop: 8 }} title={t(noAgent ? 'noInventoryNoAgent' : 'noInventory')} /> : (() => {
           const ports = mergePorts(p.listening ?? [])
           const local = ports.filter(x => x.addrs.every(loopback))
+          const bind = (l: Port) => (l.addrs.some(anyAddr) ? t('bindAll') : l.addrs.every(loopback) ? t('bindLocal') : l.addrs.join(', '))
           const table = (rows: Port[]) => (
             <Table<Port> size="small" rowKey="key" pagination={false} style={{ marginTop: 8 }} dataSource={rows}
               locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
               columns={[
-                { title: t('thPorts'), width: 92, render: (_, l) => <span className="mono">{l.proto}/{l.port}</span> },
+                { title: t('thPorts'), width: 100, render: (_, l) => <Tooltip title={compact ? `${t('thBind')}：${bind(l)}` : undefined}><span className="mono" style={{ whiteSpace: 'nowrap' }}>{l.proto}/{l.port}</span></Tooltip> },
                 { title: t('thService'), ellipsis: true, render: (_, l) => p.services?.[`${l.proto}/${l.port}`]?.name ?? '-' },
-                { title: t('thBind'), ellipsis: true, render: (_, l) => (l.addrs.some(anyAddr) ? t('bindAll') : l.addrs.every(loopback) ? t('bindLocal') : <span className="mono">{l.addrs.join(', ')}</span>) },
+                ...(compact ? [] : [{ title: t('thBind'), ellipsis: true, render: (_: unknown, l: Port) => (l.addrs.some(anyAddr) || l.addrs.every(loopback) ? bind(l) : <span className="mono">{bind(l)}</span>) }]),
                 { title: t('listenProcess'), dataIndex: 'process', ellipsis: true, render: (_, l) => <Tooltip title={l.path}>{l.process ?? '-'}</Tooltip> },
               ]} />
           )
@@ -259,38 +314,62 @@ export function AssetProfileView({ assetId, hostname, groupId, canEdit, isGroupA
       )}
 
       <EditModal open={editing} profile={p} busy={busy} onClose={() => setEditing(false)}
-        onSave={async edit => { if (await run(() => saveAssetProfile(assetId, edit))) setEditing(false) }} />
+        onSave={async (edit, meta) => {
+          if (Object.keys(edit).length === 0 && Object.keys(meta).length === 0) {
+            setEditing(false)
+            return
+          }
+          const ok = await run(async () => {
+            if (Object.keys(edit).length > 0) await saveAssetProfile(assetId, edit)
+            if (Object.keys(meta).length > 0) await saveAssetMetadata(assetId, meta)
+          }, t('saved'))
+          if (ok) setEditing(false)
+        }} />
+      <ContactsDrawer open={managingContacts} defaultGroupId={assetGroupId} onClose={() => setManagingContacts(false)} />
     </Space>
   )
 }
 
-// 编辑即锁定；已锁定的字段可以交还 AI
+// 编辑即锁定；已锁定的字段可以交还 AI；地理位置与备注单独走元数据接口
 function EditModal({ open, profile, busy, onClose, onSave }: {
-  open: boolean; profile: AssetProfile; busy: boolean; onClose: () => void; onSave: (e: ProfileEdit) => void
+  open: boolean; profile: AssetProfile; busy: boolean; onClose: () => void; onSave: (e: ProfileEdit, m: AssetMetadataEdit) => void
 }) {
   const { t } = useI18n()
   const [form] = Form.useForm()
   const locked = profile.lockedFields ?? []
-  const submit = (v: { role: string; summary: string; criticality: number }) => {
+  const submit = (v: { role: string; summary: string; criticality: number; location: string; notes: string }) => {
     const edit: ProfileEdit = {}
-    if (v.role !== (profile.role ?? '')) edit.role = v.role
+    if (v.role.trim() && v.role !== (profile.role ?? '')) edit.role = v.role
     if (v.summary !== (profile.summary ?? '')) edit.summary = v.summary
     if (v.criticality && v.criticality !== profile.criticality) edit.criticality = v.criticality
-    onSave(edit)
+    const meta: AssetMetadataEdit = {}
+    if ((v.location ?? '') !== (profile.location ?? '')) meta.location = v.location ?? ''
+    if ((v.notes ?? '') !== (profile.notes ?? '')) meta.notes = v.notes ?? ''
+    onSave(edit, meta)
   }
-  const unlock = (f: string) => onSave({ unlock: [f] })
+  const unlock = (f: string) => onSave({ unlock: [f] }, {})
   const suffix = (f: string) => locked.includes(f) && (
     <Button type="link" size="small" icon={<UnlockOutlined />} disabled={busy} onClick={() => unlock(f)}>{t('unlockToAi')}</Button>
   )
   return (
     <Modal open={open} title={t('editProfile')} onCancel={() => { if (!busy) onClose() }} onOk={() => form.submit()} confirmLoading={busy} destroyOnHidden
-      afterOpenChange={o => o && form.setFieldsValue({ role: profile.role ?? '', summary: profile.summary ?? '', criticality: profile.criticality ?? 0 })}>
+      afterOpenChange={o => o && form.setFieldsValue({
+        role: profile.role ?? '',
+        summary: profile.summary ?? '',
+        criticality: profile.criticality ?? 0,
+        location: profile.location ?? '',
+        notes: profile.notes ?? '',
+      })}>
       <Form form={form} layout="vertical" disabled={busy} onFinish={submit}>
-        <Form.Item label={<Space>{t('role')}{suffix('role')}</Space>} name="role" rules={[{ required: true, whitespace: true, max: 32 }]}><Input /></Form.Item>
+        <Form.Item label={<Space>{t('role')}{suffix('role')}</Space>} name="role" rules={profile.role ? [{ required: true, whitespace: true, max: 32 }] : [{ max: 32 }]}><Input /></Form.Item>
         <Form.Item label={<Space>{t('criticality')}{suffix('criticality')}</Space>} name="criticality">
           <Rate count={5} tooltips={[1, 2, 3, 4, 5].map(n => t(CRIT_KEY[n]))} />
         </Form.Item>
         <Form.Item label={<Space>{t('summaryLabel')}{suffix('summary')}</Space>} name="summary" rules={[{ max: 300 }]}><Input.TextArea rows={3} /></Form.Item>
+        <Form.Item label={t('assetLocation')} name="location" rules={[{ max: 128 }]}>
+          <Input placeholder={profile.cloud?.region ? t('locationCloudPlaceholder', { region: profile.cloud.region }) : undefined} />
+        </Form.Item>
+        <Form.Item label={t('assetNotes')} name="notes" rules={[{ max: 2000 }]}><Input.TextArea rows={3} /></Form.Item>
       </Form>
     </Modal>
   )

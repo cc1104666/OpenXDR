@@ -116,6 +116,36 @@ func SilentSince(v time.Time) predicate.Asset {
 	return predicate.Asset(sql.FieldEQ(FieldSilentSince, v))
 }
 
+// RetiredAt applies equality check predicate on the "retired_at" field. It's identical to RetiredAtEQ.
+func RetiredAt(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldRetiredAt, v))
+}
+
+// RetiredBy applies equality check predicate on the "retired_by" field. It's identical to RetiredByEQ.
+func RetiredBy(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldRetiredBy, v))
+}
+
+// RetiredReason applies equality check predicate on the "retired_reason" field. It's identical to RetiredReasonEQ.
+func RetiredReason(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldRetiredReason, v))
+}
+
+// ParkedAt applies equality check predicate on the "parked_at" field. It's identical to ParkedAtEQ.
+func ParkedAt(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldParkedAt, v))
+}
+
+// ParkedBy applies equality check predicate on the "parked_by" field. It's identical to ParkedByEQ.
+func ParkedBy(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldParkedBy, v))
+}
+
+// ParkedReason applies equality check predicate on the "parked_reason" field. It's identical to ParkedReasonEQ.
+func ParkedReason(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldParkedReason, v))
+}
+
 // HealthProblem applies equality check predicate on the "health_problem" field. It's identical to HealthProblemEQ.
 func HealthProblem(v string) predicate.Asset {
 	return predicate.Asset(sql.FieldEQ(FieldHealthProblem, v))
@@ -184,6 +214,21 @@ func AnnotatedFacts(v string) predicate.Asset {
 // AnnotateRequestedAt applies equality check predicate on the "annotate_requested_at" field. It's identical to AnnotateRequestedAtEQ.
 func AnnotateRequestedAt(v time.Time) predicate.Asset {
 	return predicate.Asset(sql.FieldEQ(FieldAnnotateRequestedAt, v))
+}
+
+// OwnerContactID applies equality check predicate on the "owner_contact_id" field. It's identical to OwnerContactIDEQ.
+func OwnerContactID(v uuid.UUID) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldOwnerContactID, v))
+}
+
+// Location applies equality check predicate on the "location" field. It's identical to LocationEQ.
+func Location(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldLocation, v))
+}
+
+// Notes applies equality check predicate on the "notes" field. It's identical to NotesEQ.
+func Notes(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldNotes, v))
 }
 
 // HostnameEQ applies the EQ predicate on the "hostname" field.
@@ -946,6 +991,406 @@ func SilentSinceNotNil() predicate.Asset {
 	return predicate.Asset(sql.FieldNotNull(FieldSilentSince))
 }
 
+// RetiredAtEQ applies the EQ predicate on the "retired_at" field.
+func RetiredAtEQ(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldRetiredAt, v))
+}
+
+// RetiredAtNEQ applies the NEQ predicate on the "retired_at" field.
+func RetiredAtNEQ(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldRetiredAt, v))
+}
+
+// RetiredAtIn applies the In predicate on the "retired_at" field.
+func RetiredAtIn(vs ...time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldRetiredAt, vs...))
+}
+
+// RetiredAtNotIn applies the NotIn predicate on the "retired_at" field.
+func RetiredAtNotIn(vs ...time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldRetiredAt, vs...))
+}
+
+// RetiredAtGT applies the GT predicate on the "retired_at" field.
+func RetiredAtGT(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldRetiredAt, v))
+}
+
+// RetiredAtGTE applies the GTE predicate on the "retired_at" field.
+func RetiredAtGTE(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldRetiredAt, v))
+}
+
+// RetiredAtLT applies the LT predicate on the "retired_at" field.
+func RetiredAtLT(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldRetiredAt, v))
+}
+
+// RetiredAtLTE applies the LTE predicate on the "retired_at" field.
+func RetiredAtLTE(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldRetiredAt, v))
+}
+
+// RetiredAtIsNil applies the IsNil predicate on the "retired_at" field.
+func RetiredAtIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldRetiredAt))
+}
+
+// RetiredAtNotNil applies the NotNil predicate on the "retired_at" field.
+func RetiredAtNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldRetiredAt))
+}
+
+// RetiredByEQ applies the EQ predicate on the "retired_by" field.
+func RetiredByEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldRetiredBy, v))
+}
+
+// RetiredByNEQ applies the NEQ predicate on the "retired_by" field.
+func RetiredByNEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldRetiredBy, v))
+}
+
+// RetiredByIn applies the In predicate on the "retired_by" field.
+func RetiredByIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldRetiredBy, vs...))
+}
+
+// RetiredByNotIn applies the NotIn predicate on the "retired_by" field.
+func RetiredByNotIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldRetiredBy, vs...))
+}
+
+// RetiredByGT applies the GT predicate on the "retired_by" field.
+func RetiredByGT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldRetiredBy, v))
+}
+
+// RetiredByGTE applies the GTE predicate on the "retired_by" field.
+func RetiredByGTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldRetiredBy, v))
+}
+
+// RetiredByLT applies the LT predicate on the "retired_by" field.
+func RetiredByLT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldRetiredBy, v))
+}
+
+// RetiredByLTE applies the LTE predicate on the "retired_by" field.
+func RetiredByLTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldRetiredBy, v))
+}
+
+// RetiredByContains applies the Contains predicate on the "retired_by" field.
+func RetiredByContains(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContains(FieldRetiredBy, v))
+}
+
+// RetiredByHasPrefix applies the HasPrefix predicate on the "retired_by" field.
+func RetiredByHasPrefix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasPrefix(FieldRetiredBy, v))
+}
+
+// RetiredByHasSuffix applies the HasSuffix predicate on the "retired_by" field.
+func RetiredByHasSuffix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasSuffix(FieldRetiredBy, v))
+}
+
+// RetiredByIsNil applies the IsNil predicate on the "retired_by" field.
+func RetiredByIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldRetiredBy))
+}
+
+// RetiredByNotNil applies the NotNil predicate on the "retired_by" field.
+func RetiredByNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldRetiredBy))
+}
+
+// RetiredByEqualFold applies the EqualFold predicate on the "retired_by" field.
+func RetiredByEqualFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEqualFold(FieldRetiredBy, v))
+}
+
+// RetiredByContainsFold applies the ContainsFold predicate on the "retired_by" field.
+func RetiredByContainsFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContainsFold(FieldRetiredBy, v))
+}
+
+// RetiredReasonEQ applies the EQ predicate on the "retired_reason" field.
+func RetiredReasonEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldRetiredReason, v))
+}
+
+// RetiredReasonNEQ applies the NEQ predicate on the "retired_reason" field.
+func RetiredReasonNEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldRetiredReason, v))
+}
+
+// RetiredReasonIn applies the In predicate on the "retired_reason" field.
+func RetiredReasonIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldRetiredReason, vs...))
+}
+
+// RetiredReasonNotIn applies the NotIn predicate on the "retired_reason" field.
+func RetiredReasonNotIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldRetiredReason, vs...))
+}
+
+// RetiredReasonGT applies the GT predicate on the "retired_reason" field.
+func RetiredReasonGT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldRetiredReason, v))
+}
+
+// RetiredReasonGTE applies the GTE predicate on the "retired_reason" field.
+func RetiredReasonGTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldRetiredReason, v))
+}
+
+// RetiredReasonLT applies the LT predicate on the "retired_reason" field.
+func RetiredReasonLT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldRetiredReason, v))
+}
+
+// RetiredReasonLTE applies the LTE predicate on the "retired_reason" field.
+func RetiredReasonLTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldRetiredReason, v))
+}
+
+// RetiredReasonContains applies the Contains predicate on the "retired_reason" field.
+func RetiredReasonContains(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContains(FieldRetiredReason, v))
+}
+
+// RetiredReasonHasPrefix applies the HasPrefix predicate on the "retired_reason" field.
+func RetiredReasonHasPrefix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasPrefix(FieldRetiredReason, v))
+}
+
+// RetiredReasonHasSuffix applies the HasSuffix predicate on the "retired_reason" field.
+func RetiredReasonHasSuffix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasSuffix(FieldRetiredReason, v))
+}
+
+// RetiredReasonIsNil applies the IsNil predicate on the "retired_reason" field.
+func RetiredReasonIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldRetiredReason))
+}
+
+// RetiredReasonNotNil applies the NotNil predicate on the "retired_reason" field.
+func RetiredReasonNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldRetiredReason))
+}
+
+// RetiredReasonEqualFold applies the EqualFold predicate on the "retired_reason" field.
+func RetiredReasonEqualFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEqualFold(FieldRetiredReason, v))
+}
+
+// RetiredReasonContainsFold applies the ContainsFold predicate on the "retired_reason" field.
+func RetiredReasonContainsFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContainsFold(FieldRetiredReason, v))
+}
+
+// ParkedAtEQ applies the EQ predicate on the "parked_at" field.
+func ParkedAtEQ(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldParkedAt, v))
+}
+
+// ParkedAtNEQ applies the NEQ predicate on the "parked_at" field.
+func ParkedAtNEQ(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldParkedAt, v))
+}
+
+// ParkedAtIn applies the In predicate on the "parked_at" field.
+func ParkedAtIn(vs ...time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldParkedAt, vs...))
+}
+
+// ParkedAtNotIn applies the NotIn predicate on the "parked_at" field.
+func ParkedAtNotIn(vs ...time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldParkedAt, vs...))
+}
+
+// ParkedAtGT applies the GT predicate on the "parked_at" field.
+func ParkedAtGT(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldParkedAt, v))
+}
+
+// ParkedAtGTE applies the GTE predicate on the "parked_at" field.
+func ParkedAtGTE(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldParkedAt, v))
+}
+
+// ParkedAtLT applies the LT predicate on the "parked_at" field.
+func ParkedAtLT(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldParkedAt, v))
+}
+
+// ParkedAtLTE applies the LTE predicate on the "parked_at" field.
+func ParkedAtLTE(v time.Time) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldParkedAt, v))
+}
+
+// ParkedAtIsNil applies the IsNil predicate on the "parked_at" field.
+func ParkedAtIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldParkedAt))
+}
+
+// ParkedAtNotNil applies the NotNil predicate on the "parked_at" field.
+func ParkedAtNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldParkedAt))
+}
+
+// ParkedByEQ applies the EQ predicate on the "parked_by" field.
+func ParkedByEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldParkedBy, v))
+}
+
+// ParkedByNEQ applies the NEQ predicate on the "parked_by" field.
+func ParkedByNEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldParkedBy, v))
+}
+
+// ParkedByIn applies the In predicate on the "parked_by" field.
+func ParkedByIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldParkedBy, vs...))
+}
+
+// ParkedByNotIn applies the NotIn predicate on the "parked_by" field.
+func ParkedByNotIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldParkedBy, vs...))
+}
+
+// ParkedByGT applies the GT predicate on the "parked_by" field.
+func ParkedByGT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldParkedBy, v))
+}
+
+// ParkedByGTE applies the GTE predicate on the "parked_by" field.
+func ParkedByGTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldParkedBy, v))
+}
+
+// ParkedByLT applies the LT predicate on the "parked_by" field.
+func ParkedByLT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldParkedBy, v))
+}
+
+// ParkedByLTE applies the LTE predicate on the "parked_by" field.
+func ParkedByLTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldParkedBy, v))
+}
+
+// ParkedByContains applies the Contains predicate on the "parked_by" field.
+func ParkedByContains(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContains(FieldParkedBy, v))
+}
+
+// ParkedByHasPrefix applies the HasPrefix predicate on the "parked_by" field.
+func ParkedByHasPrefix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasPrefix(FieldParkedBy, v))
+}
+
+// ParkedByHasSuffix applies the HasSuffix predicate on the "parked_by" field.
+func ParkedByHasSuffix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasSuffix(FieldParkedBy, v))
+}
+
+// ParkedByIsNil applies the IsNil predicate on the "parked_by" field.
+func ParkedByIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldParkedBy))
+}
+
+// ParkedByNotNil applies the NotNil predicate on the "parked_by" field.
+func ParkedByNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldParkedBy))
+}
+
+// ParkedByEqualFold applies the EqualFold predicate on the "parked_by" field.
+func ParkedByEqualFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEqualFold(FieldParkedBy, v))
+}
+
+// ParkedByContainsFold applies the ContainsFold predicate on the "parked_by" field.
+func ParkedByContainsFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContainsFold(FieldParkedBy, v))
+}
+
+// ParkedReasonEQ applies the EQ predicate on the "parked_reason" field.
+func ParkedReasonEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldParkedReason, v))
+}
+
+// ParkedReasonNEQ applies the NEQ predicate on the "parked_reason" field.
+func ParkedReasonNEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldParkedReason, v))
+}
+
+// ParkedReasonIn applies the In predicate on the "parked_reason" field.
+func ParkedReasonIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldParkedReason, vs...))
+}
+
+// ParkedReasonNotIn applies the NotIn predicate on the "parked_reason" field.
+func ParkedReasonNotIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldParkedReason, vs...))
+}
+
+// ParkedReasonGT applies the GT predicate on the "parked_reason" field.
+func ParkedReasonGT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldParkedReason, v))
+}
+
+// ParkedReasonGTE applies the GTE predicate on the "parked_reason" field.
+func ParkedReasonGTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldParkedReason, v))
+}
+
+// ParkedReasonLT applies the LT predicate on the "parked_reason" field.
+func ParkedReasonLT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldParkedReason, v))
+}
+
+// ParkedReasonLTE applies the LTE predicate on the "parked_reason" field.
+func ParkedReasonLTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldParkedReason, v))
+}
+
+// ParkedReasonContains applies the Contains predicate on the "parked_reason" field.
+func ParkedReasonContains(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContains(FieldParkedReason, v))
+}
+
+// ParkedReasonHasPrefix applies the HasPrefix predicate on the "parked_reason" field.
+func ParkedReasonHasPrefix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasPrefix(FieldParkedReason, v))
+}
+
+// ParkedReasonHasSuffix applies the HasSuffix predicate on the "parked_reason" field.
+func ParkedReasonHasSuffix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasSuffix(FieldParkedReason, v))
+}
+
+// ParkedReasonIsNil applies the IsNil predicate on the "parked_reason" field.
+func ParkedReasonIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldParkedReason))
+}
+
+// ParkedReasonNotNil applies the NotNil predicate on the "parked_reason" field.
+func ParkedReasonNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldParkedReason))
+}
+
+// ParkedReasonEqualFold applies the EqualFold predicate on the "parked_reason" field.
+func ParkedReasonEqualFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEqualFold(FieldParkedReason, v))
+}
+
+// ParkedReasonContainsFold applies the ContainsFold predicate on the "parked_reason" field.
+func ParkedReasonContainsFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContainsFold(FieldParkedReason, v))
+}
+
 // HealthProblemEQ applies the EQ predicate on the "health_problem" field.
 func HealthProblemEQ(v string) predicate.Asset {
 	return predicate.Asset(sql.FieldEQ(FieldHealthProblem, v))
@@ -1189,6 +1634,16 @@ func InventoryAtIsNil() predicate.Asset {
 // InventoryAtNotNil applies the NotNil predicate on the "inventory_at" field.
 func InventoryAtNotNil() predicate.Asset {
 	return predicate.Asset(sql.FieldNotNull(FieldInventoryAt))
+}
+
+// ContainersIsNil applies the IsNil predicate on the "containers" field.
+func ContainersIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldContainers))
+}
+
+// ContainersNotNil applies the NotNil predicate on the "containers" field.
+func ContainersNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldContainers))
 }
 
 // SoftwareIsNil applies the IsNil predicate on the "software" field.
@@ -1896,6 +2351,186 @@ func AnnotateRequestedAtNotNil() predicate.Asset {
 	return predicate.Asset(sql.FieldNotNull(FieldAnnotateRequestedAt))
 }
 
+// OwnerContactIDEQ applies the EQ predicate on the "owner_contact_id" field.
+func OwnerContactIDEQ(v uuid.UUID) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldOwnerContactID, v))
+}
+
+// OwnerContactIDNEQ applies the NEQ predicate on the "owner_contact_id" field.
+func OwnerContactIDNEQ(v uuid.UUID) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldOwnerContactID, v))
+}
+
+// OwnerContactIDIn applies the In predicate on the "owner_contact_id" field.
+func OwnerContactIDIn(vs ...uuid.UUID) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldOwnerContactID, vs...))
+}
+
+// OwnerContactIDNotIn applies the NotIn predicate on the "owner_contact_id" field.
+func OwnerContactIDNotIn(vs ...uuid.UUID) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldOwnerContactID, vs...))
+}
+
+// OwnerContactIDIsNil applies the IsNil predicate on the "owner_contact_id" field.
+func OwnerContactIDIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldOwnerContactID))
+}
+
+// OwnerContactIDNotNil applies the NotNil predicate on the "owner_contact_id" field.
+func OwnerContactIDNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldOwnerContactID))
+}
+
+// LocationEQ applies the EQ predicate on the "location" field.
+func LocationEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldLocation, v))
+}
+
+// LocationNEQ applies the NEQ predicate on the "location" field.
+func LocationNEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldLocation, v))
+}
+
+// LocationIn applies the In predicate on the "location" field.
+func LocationIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldLocation, vs...))
+}
+
+// LocationNotIn applies the NotIn predicate on the "location" field.
+func LocationNotIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldLocation, vs...))
+}
+
+// LocationGT applies the GT predicate on the "location" field.
+func LocationGT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldLocation, v))
+}
+
+// LocationGTE applies the GTE predicate on the "location" field.
+func LocationGTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldLocation, v))
+}
+
+// LocationLT applies the LT predicate on the "location" field.
+func LocationLT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldLocation, v))
+}
+
+// LocationLTE applies the LTE predicate on the "location" field.
+func LocationLTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldLocation, v))
+}
+
+// LocationContains applies the Contains predicate on the "location" field.
+func LocationContains(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContains(FieldLocation, v))
+}
+
+// LocationHasPrefix applies the HasPrefix predicate on the "location" field.
+func LocationHasPrefix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasPrefix(FieldLocation, v))
+}
+
+// LocationHasSuffix applies the HasSuffix predicate on the "location" field.
+func LocationHasSuffix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasSuffix(FieldLocation, v))
+}
+
+// LocationIsNil applies the IsNil predicate on the "location" field.
+func LocationIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldLocation))
+}
+
+// LocationNotNil applies the NotNil predicate on the "location" field.
+func LocationNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldLocation))
+}
+
+// LocationEqualFold applies the EqualFold predicate on the "location" field.
+func LocationEqualFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEqualFold(FieldLocation, v))
+}
+
+// LocationContainsFold applies the ContainsFold predicate on the "location" field.
+func LocationContainsFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContainsFold(FieldLocation, v))
+}
+
+// NotesEQ applies the EQ predicate on the "notes" field.
+func NotesEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEQ(FieldNotes, v))
+}
+
+// NotesNEQ applies the NEQ predicate on the "notes" field.
+func NotesNEQ(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldNEQ(FieldNotes, v))
+}
+
+// NotesIn applies the In predicate on the "notes" field.
+func NotesIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldIn(FieldNotes, vs...))
+}
+
+// NotesNotIn applies the NotIn predicate on the "notes" field.
+func NotesNotIn(vs ...string) predicate.Asset {
+	return predicate.Asset(sql.FieldNotIn(FieldNotes, vs...))
+}
+
+// NotesGT applies the GT predicate on the "notes" field.
+func NotesGT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGT(FieldNotes, v))
+}
+
+// NotesGTE applies the GTE predicate on the "notes" field.
+func NotesGTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldGTE(FieldNotes, v))
+}
+
+// NotesLT applies the LT predicate on the "notes" field.
+func NotesLT(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLT(FieldNotes, v))
+}
+
+// NotesLTE applies the LTE predicate on the "notes" field.
+func NotesLTE(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldLTE(FieldNotes, v))
+}
+
+// NotesContains applies the Contains predicate on the "notes" field.
+func NotesContains(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContains(FieldNotes, v))
+}
+
+// NotesHasPrefix applies the HasPrefix predicate on the "notes" field.
+func NotesHasPrefix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasPrefix(FieldNotes, v))
+}
+
+// NotesHasSuffix applies the HasSuffix predicate on the "notes" field.
+func NotesHasSuffix(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldHasSuffix(FieldNotes, v))
+}
+
+// NotesIsNil applies the IsNil predicate on the "notes" field.
+func NotesIsNil() predicate.Asset {
+	return predicate.Asset(sql.FieldIsNull(FieldNotes))
+}
+
+// NotesNotNil applies the NotNil predicate on the "notes" field.
+func NotesNotNil() predicate.Asset {
+	return predicate.Asset(sql.FieldNotNull(FieldNotes))
+}
+
+// NotesEqualFold applies the EqualFold predicate on the "notes" field.
+func NotesEqualFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldEqualFold(FieldNotes, v))
+}
+
+// NotesContainsFold applies the ContainsFold predicate on the "notes" field.
+func NotesContainsFold(v string) predicate.Asset {
+	return predicate.Asset(sql.FieldContainsFold(FieldNotes, v))
+}
+
 // HasEvents applies the HasEdge predicate on the "events" edge.
 func HasEvents() predicate.Asset {
 	return predicate.Asset(func(s *sql.Selector) {
@@ -1957,6 +2592,29 @@ func HasCommands() predicate.Asset {
 func HasCommandsWith(preds ...predicate.Command) predicate.Asset {
 	return predicate.Asset(func(s *sql.Selector) {
 		step := newCommandsStep()
+		sqlgraph.HasNeighborsWith(s, step, func(s *sql.Selector) {
+			for _, p := range preds {
+				p(s)
+			}
+		})
+	})
+}
+
+// HasOwnerContact applies the HasEdge predicate on the "owner_contact" edge.
+func HasOwnerContact() predicate.Asset {
+	return predicate.Asset(func(s *sql.Selector) {
+		step := sqlgraph.NewStep(
+			sqlgraph.From(Table, FieldID),
+			sqlgraph.Edge(sqlgraph.M2O, true, OwnerContactTable, OwnerContactColumn),
+		)
+		sqlgraph.HasNeighbors(s, step)
+	})
+}
+
+// HasOwnerContactWith applies the HasEdge predicate on the "owner_contact" edge with a given conditions (other predicates).
+func HasOwnerContactWith(preds ...predicate.Contact) predicate.Asset {
+	return predicate.Asset(func(s *sql.Selector) {
+		step := newOwnerContactStep()
 		sqlgraph.HasNeighborsWith(s, step, func(s *sql.Selector) {
 			for _, p := range preds {
 				p(s)

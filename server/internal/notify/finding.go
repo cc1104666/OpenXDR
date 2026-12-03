@@ -30,10 +30,6 @@ func (n *Notifier) sweepFindings(ctx context.Context) error {
 		n.start = time.Time{}
 		return nil
 	}
-	if cutoff.IsZero() {
-		cutoff = now
-		n.start = now
-	}
 	// 固定探针确认的持续紧急风险由服务端定为5级，沿用当前渠道数值门槛。
 	if target.MinSeverity > 5 {
 		return nil
@@ -100,10 +96,15 @@ func (n *Notifier) sweepFindings(ctx context.Context) error {
 }
 
 // findingTarget 使用持久配置的激活边界，避免 HA 接管把尚未送达的合法升级错当历史。
-// 仅从未保存过配置时沿用环境默认值与进程起点；读取失败或损坏不能退回其他目标。
+// 仅从未保存过配置时沿用环境默认值；起点都是持久的启用时刻（见 Settings.since）；读取失败或损坏不能退回其他目标。
 func (n *Notifier) findingTarget(ctx context.Context) (Target, time.Time, error) {
 	row, err := n.Settings.DB.Setting.Get(ctx, settingKey)
 	if ent.IsNotFound(err) {
+		if n.start.IsZero() && n.Settings.Default.URL != "" {
+			if n.start, err = n.Settings.since(ctx); err != nil {
+				return Target{}, time.Time{}, err
+			}
+		}
 		return n.Settings.Default, n.start, nil
 	}
 	if err != nil {
@@ -113,7 +114,16 @@ func (n *Notifier) findingTarget(ctx context.Context) (Target, time.Time, error)
 	if json.Unmarshal(row.Value, &target) != nil || target == nil || row.UpdatedAt.IsZero() {
 		return Target{}, time.Time{}, errors.New("运维风险通知配置损坏，停止发送")
 	}
-	return *target, row.UpdatedAt, nil
+	if target.URL == "" {
+		return *target, time.Time{}, nil
+	}
+	// 起点用持久的启用时刻而不是配置行的 UpdatedAt：启用期间改配置会刷新后者，正在重试的升级就再也不合格；
+	// 每轮现读不用进程缓存，别的节点停用再启用后也能跟上新起点
+	start, err := n.Settings.since(ctx)
+	if err != nil {
+		return Target{}, time.Time{}, err
+	}
+	return *target, start, nil
 }
 
 func findingAssetScope() predicate.Finding {

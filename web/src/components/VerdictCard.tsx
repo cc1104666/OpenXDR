@@ -3,6 +3,7 @@ import { Alert, Card, Collapse, Empty, Flex, Space, Table, Tag, Timeline, Typogr
 import type { ReactNode } from 'react'
 import type { RecordEvidence, Verdict } from '../api'
 import { useI18n, type MsgKey } from '../i18n'
+import { RefText } from './ControlRefs'
 import { GeminiSparkle } from './Logo'
 
 const ACTION_CODE_LABELS: Record<string, { zh: string; en: string; color: string }> = {
@@ -41,6 +42,17 @@ function splitVerdictSummary(summary?: string): { headline: string; detail: stri
 }
 
 // 研判结论放在详情页最上面：首屏看一句话核心结论、AI 自治取证进度与动作标签，详细依据与证据边界按需展开
+// 研判调查工具的显示名：工具标识是给模型用的，界面上展示人能看懂的名字
+const TOOL_LABELS: Record<string, MsgKey> = {
+  query_event_raw: 'toolEventRaw',
+  query_event_context: 'toolEventContext',
+  query_events: 'toolQueryEvents',
+  process_lineage: 'toolProcessLineage',
+  process_baseline: 'toolProcessBaseline',
+  host_alerts: 'toolHostAlerts',
+  collect_endpoint_evidence: 'toolEndpointEvidence',
+}
+
 export function VerdictCard({ verdict }: { verdict: Verdict | null }) {
   const { t, locale } = useI18n()
   const { token } = theme.useToken()
@@ -83,7 +95,7 @@ export function VerdictCard({ verdict }: { verdict: Verdict | null }) {
         {headline && (
           <div style={{ marginBottom: 12 }}>
             <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>{t('triageCoreConclusion')}</Typography.Text>
-            <Typography.Paragraph strong style={{ fontSize: 15, lineHeight: 1.65, marginBottom: 0 }}>{headline}</Typography.Paragraph>
+            <Typography.Paragraph strong style={{ fontSize: 15, lineHeight: 1.65, marginBottom: 0 }}><RefText text={headline} /></Typography.Paragraph>
           </div>
         )}
         {(queries.length > 0 || actionCodes.length > 0) && (
@@ -91,7 +103,7 @@ export function VerdictCard({ verdict }: { verdict: Verdict | null }) {
             {queries.length > 0 && (
               <Tag color="blue" style={{ margin: 0, padding: '2px 10px', fontSize: 12 }}>
                 {t('triageAutonomyBadge', { n: queries.length, r: totalRecords })}
-                {Object.keys(toolCounts).length > 0 && ` · ${Object.entries(toolCounts).map(([k, c]) => `${k}×${c}`).join(' / ')}`}
+                {Object.keys(toolCounts).length > 0 && ` · ${Object.entries(toolCounts).map(([k, c]) => `${TOOL_LABELS[k] ? t(TOOL_LABELS[k]) : k}×${c}`).join(' / ')}`}
               </Tag>
             )}
             {actionCodes.map(code => {
@@ -107,13 +119,13 @@ export function VerdictCard({ verdict }: { verdict: Verdict | null }) {
         {!!chain.length && (
           <div style={{ marginBottom: 12 }}>
             <Typography.Title level={5} style={{ marginTop: 4, marginBottom: 10 }}>{t('triageModelChain')}</Typography.Title>
-            <Timeline items={chain.map(s => ({ color: meta?.color ?? token.colorPrimary, content: s }))} />
+            <Timeline items={chain.map(s => ({ color: meta?.color ?? token.colorPrimary, content: <RefText text={s} /> }))} />
           </div>
         )}
         {!actionCodes.length && !!actions.length && (
           <div style={{ marginBottom: 12 }}>
             <Typography.Title level={5} style={{ marginTop: 4 }}>{t('suggestedActions')}</Typography.Title>
-            <ol className="action-list">{actions.map((s, i) => <li key={i}>{s}</li>)}</ol>
+            <ol className="action-list">{actions.map((s, i) => <li key={i}><RefText text={s} /></li>)}</ol>
           </div>
         )}
         {hasFoldContent && (
@@ -125,13 +137,13 @@ export function VerdictCard({ verdict }: { verdict: Verdict | null }) {
                 {detail && (
                   <div>
                     <Typography.Text type="secondary">{t('triageModelSummary')}</Typography.Text>
-                    <Typography.Paragraph style={{ lineHeight: 1.75, marginBottom: 0, marginTop: 4 }}>{detail}</Typography.Paragraph>
+                    <Typography.Paragraph style={{ lineHeight: 1.75, marginBottom: 0, marginTop: 4 }}><RefText text={detail} /></Typography.Paragraph>
                   </div>
                 )}
                 {!!actionCodes.length && !!actions.length && (
                   <div>
                     <Typography.Text type="secondary">{t('suggestedActions')}</Typography.Text>
-                    <ol className="action-list" style={{ marginTop: 4, marginBottom: 0 }}>{actions.map((s, i) => <li key={i}>{s}</li>)}</ol>
+                    <ol className="action-list" style={{ marginTop: 4, marginBottom: 0 }}>{actions.map((s, i) => <li key={i}><RefText text={s} /></li>)}</ol>
                   </div>
                 )}
                 {!!verdict.evidence_observations?.length && <EvidenceObservations observations={verdict.evidence_observations} />}

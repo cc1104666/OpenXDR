@@ -12,6 +12,7 @@ import (
 	"openxdr/server/ent/incident"
 	"openxdr/server/ent/predicate"
 	"openxdr/server/internal/decoy"
+	"openxdr/server/internal/facts"
 )
 
 // Severity 高危及以上的级别阈值：用于高危可疑事件的复核判定、误报统计与自动化识别的安全边界
@@ -19,6 +20,9 @@ const Severity = 4
 
 // ClosedBy 系统自动结案的 resolved_by，用来和分析师的人工结论区分
 const ClosedBy = "system"
+
+// HandoffPrefix 结案审计确定结不掉、转人工复核时工作原因的前缀；每日汇总按它挑出这类事件
+const HandoffPrefix = "AI 无法自动结案："
 
 // unresolved 引擎已研判但分析师还没结案的也算未结案
 func unresolved() predicate.Incident { return incident.StatusIn("open", "triaged") }
@@ -50,6 +54,28 @@ func humanEscalation() predicate.Incident {
 
 func severe() predicate.Incident { return incident.HasAlertsWith(alert.SeverityGTE(Severity)) }
 
+// uncoveredSevere 有严重告警，或有高危告警所在主机没有能兜底的有效主机事实（facts.HostCoverage，单项变更的批准不算）：
+// 这时 AI 的良性结论没有人写过的业务依据兜底，既进不了良性结案，也不能静默
+func uncoveredSevere() predicate.Incident {
+	return func(s *sql.Selector) {
+		s.Where(sql.ExprP(fmt.Sprintf(`EXISTS (SELECT 1 FROM alerts a WHERE a.incident_id = %s AND a.severity >= %d AND (a.severity > %d OR NOT EXISTS (
+			SELECT 1 FROM facts f WHERE f.asset_id = a.asset_id AND %s AND f.retired_at IS NULL AND (f.expires_at IS NULL OR f.expires_at > now()))))`,
+			s.C(incident.FieldID), Severity, Severity, facts.HostCoverageSQL("f"))))
+	}
+}
+
+// HandedOff 结案审计确定结不掉、已转人工复核的未结案事件（工作原因带 HandoffPrefix）：进每日汇总，不再静默挂着
+func HandedOff() predicate.Incident {
+	return incident.And(unresolved(), func(s *sql.Selector) {
+		s.Where(sql.ExprP(fmt.Sprintf(`COALESCE(%[1]s->>'owner', '') = 'human' AND COALESCE(%[1]s->>'reason', '') LIKE '%[2]s%%'`, s.C(incident.FieldWork), HandoffPrefix)))
+	})
+}
+
+// SevereBenign 未结案、AI 判良性但带没有事实兜底的高危或严重告警：要人确认，按天汇总推送而不逐条推
+func SevereBenign() predicate.Incident {
+	return incident.And(unresolved(), benign(), uncoveredSevere())
+}
+
 func decoyAlert() predicate.Alert { return alert.RuleIDHasPrefix(decoy.ObservationRulePrefix) }
 
 // decoyReview 含分析师提交的诱饵观察：人点名要复核，AI 判良性也不能替人结案。
@@ -62,7 +88,7 @@ func DecoyOnly() predicate.Incident {
 
 // quiet 已由 AI 研判（status=triaged 且无升级类待重研判证据）、不含人工提交的诱饵观察、无需隔离/阻断响应或不可避免的原始记录人工补取，
 // 且满足以下任一静默自治条件：
-//  1. AI 判良性（benign，不论原规则级别）；
+//  1. AI 判良性（benign），且没有缺少事实兜底的高危或严重告警（uncoveredSevere）；
 //  2. AI 判可疑（suspicious）且级别低于高危（< Severity）。
 //
 // 未经人工采纳的 AI 结案建议（closure_proposal）不能降低高危可疑事件的复核要求。
@@ -74,7 +100,7 @@ func quiet() predicate.Incident {
 		incident.Not(humanEscalation()),
 		managedWork(),
 		incident.Or(
-			benign(),
+			incident.And(benign(), incident.Not(uncoveredSevere())),
 			incident.And(
 				suspicious(),
 				incident.Not(severe()),
@@ -88,7 +114,7 @@ func Needed() predicate.Incident {
 	return incident.And(unresolved(), incident.Not(quiet()))
 }
 
-// StaleBenign AI 判良性、无需人工响应或原始记录补取、不含人工提交的诱饵观察、之后没有待重研判的新证据且创建早于 before：到期由系统自动按误报结案。
+// StaleBenign AI 判良性、没有缺事实兜底的高危或严重告警、无需人工响应或原始记录补取、不含人工提交的诱饵观察、之后没有待重研判的新证据且创建早于 before：到期交独立审计按误报结案。
 // 静默不通知的可疑事件（suspicious）不在此列：无需即时打扰人不等于已证明误报，不能自动按 false_positive 结案。
 // 结论之后又并入了新证据（待重研判）或分析师重开（open）的不算：旧结论没看过新证据，不能拿它结案
 func StaleBenign(before time.Time) predicate.Incident {
@@ -97,6 +123,7 @@ func StaleBenign(before time.Time) predicate.Incident {
 		incident.Not(Urgent()),
 		incident.Not(newer(incident.FieldEvidenceAt)),
 		benign(),
+		incident.Not(uncoveredSevere()),
 		incident.Not(hasEvidenceGap()),
 		managedWork(),
 		incident.Not(humanEscalation()),

@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"openxdr/server/ent"
 	"openxdr/server/ent/commandpolicy"
+	"openxdr/server/internal/clockskew"
 	"openxdr/server/internal/commandgate"
 	"openxdr/server/internal/findings"
 	"openxdr/server/internal/response"
@@ -24,8 +25,8 @@ func TestFindingAutonomyClaimsBudgetAndScope(t *testing.T) {
 	ctx, db := testdb.New(t)
 	g := db.Group.Create().SetName("g").SaveX(ctx)
 	other := db.Group.Create().SetName("other").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
-	b := db.Asset.Create().SetHostname("b").SetGroupID(other.ID).SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
+	b := db.Asset.Create().SetHostname("b").SetGroupID(other.ID).SetOs("linux").SaveX(ctx)
 	session := db.AgentSession.Create().SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SaveX(ctx)
 	task := db.Task.Create().SetID(findings.FollowupTask).SetName("followup").SetSchedule("*/30 * * * *").SetPrompt("p").SaveX(ctx)
 	db.TaskRun.Create().SetTaskID(task.ID).SetGroupID(g.ID).SetSessionID(session.ID).SetScheduledAt(time.Now()).SetStatus("running").SaveX(ctx)
@@ -44,17 +45,27 @@ func TestFindingAutonomyClaimsBudgetAndScope(t *testing.T) {
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("second claim %d %v", len(rows), err)
 	}
-	if err := svc.guardFindingExec(ctx, session, b.ID, "df -h"); err == nil {
+	guard := func(host uuid.UUID, cmd string) error {
+		_, _, err := svc.findingExecTarget(ctx, session, host, cmd)
+		return err
+	}
+	if err := guard(b.ID, "df -h"); err == nil {
 		t.Fatal("cross group host accepted")
 	}
-	if err := svc.guardFindingExec(ctx, session, a.ID, "df -h"); err != nil {
+	if err := guard(a.ID, "df -h"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.guardFindingExec(ctx, session, a.ID, "systemctl restart -- test.service"); err == nil {
+	for _, cmd := range []string{"iptables -S", "iptables -L -n -v", "nft list ruleset"} {
+		if err := guard(a.ID, cmd); err != nil {
+			t.Fatalf("只读防火墙诊断被拒：%s: %v", cmd, err)
+		}
+	}
+	if err := guard(a.ID, "systemctl restart -- test.service"); err == nil {
 		t.Fatal("write without trusted maintenance scope accepted")
 	}
-	if _, err := svc.findingExecTarget(ctx, session, a.ID, "docker exec x ls", uuid.MustParse(strings.TrimPrefix(session.Subjects[0], "finding:"))); err == nil || !strings.Contains(err.Error(), "自治跟进只允许只读命令") {
-		t.Fatalf("unexpected denial: %v", err)
+	// 黑名单：非模板写操作归属到待办后交通用命令闸门（硬拒绝 → 组黑名单 → AI 审计员），不在这里拒绝
+	if target, templated, err := svc.findingExecTarget(ctx, session, a.ID, "docker exec x ls", uuid.MustParse(strings.TrimPrefix(session.Subjects[0], "finding:"))); err != nil || target == nil || templated {
+		t.Fatalf("非模板写操作应归属待办并交通用闸门: %v %v %v", target, templated, err)
 	}
 	called := 0
 	svc.RevalidateFindingRepair = func(context.Context, *ent.AgentSession, *ent.Finding, string) error { return nil }
@@ -65,24 +76,24 @@ func TestFindingAutonomyClaimsBudgetAndScope(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := svc.findingExecTarget(ctx, session, a.ID, "systemctl restart -- test.service", uuid.MustParse(strings.TrimPrefix(session.Subjects[0], "finding:"))); err != nil || called != 1 {
+	if _, templated, err := svc.findingExecTarget(ctx, session, a.ID, "systemctl restart -- test.service", uuid.MustParse(strings.TrimPrefix(session.Subjects[0], "finding:"))); err != nil || called != 1 || !templated {
 		t.Fatalf("trusted scope not consulted: %v %d", err, called)
 	}
-	if err := svc.guardFindingExec(ctx, session, a.ID, "systemctl restart production.service"); err == nil {
-		t.Fatal("out of scope write accepted")
+	if _, templated, err := svc.findingExecTarget(ctx, session, a.ID, "systemctl restart production.service", uuid.MustParse(strings.TrimPrefix(session.Subjects[0], "finding:"))); err != nil || templated || called != 1 {
+		t.Fatalf("非模板写法不走模板授权，交通用闸门: %v %v %d", templated, err, called)
 	}
 	// 未知写操作不能补发，独立只读观察仍可继续。
 	db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd("systemctl restart app").SetStatus("unknown").SaveX(ctx)
-	if err := svc.guardFindingExec(ctx, session, a.ID, "systemctl restart app"); err == nil {
+	if err := guard(a.ID, "systemctl restart app"); err == nil {
 		t.Fatal("unknown replay accepted")
 	}
-	if err := svc.guardFindingExec(ctx, session, a.ID, "df -h"); err != nil {
+	if err := guard(a.ID, "df -h"); err != nil {
 		t.Fatal(err)
 	}
 	id := uuid.MustParse(strings.TrimPrefix(session.Subjects[0], "finding:"))
 	f := db.Finding.GetX(ctx, id)
 	db.Finding.UpdateOneID(f.ID).SetWorkAttempts(4).ExecX(ctx)
-	if err := svc.guardFindingExec(ctx, session, a.ID, "systemctl restart app"); err == nil {
+	if err := guard(a.ID, "systemctl restart app"); err == nil {
 		t.Fatal("budget ignored")
 	}
 	if err := findings.Release(ctx, db, session.ID, time.Now()); err != nil {
@@ -92,24 +103,31 @@ func TestFindingAutonomyClaimsBudgetAndScope(t *testing.T) {
 	if f.WorkSessionID != nil || f.WorkLeaseUntil != nil || f.WorkNextCheckAt == nil || f.WorkNextCheckAt.Before(time.Now().Add(23*time.Hour)) {
 		t.Fatalf("not deferred: %+v", f)
 	}
-	if err := svc.guardFindingExec(ctx, session, a.ID, "df -h"); err == nil {
+	if err := guard(a.ID, "df -h"); err == nil {
 		t.Fatal("released task may execute")
 	}
 }
 
 func TestFindingResolvedRequiresFreshIndependentEvidence(t *testing.T) {
 	ctx, db := testdb.New(t)
+	now, err := clockskew.DBNow(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := now.Add(-30 * time.Second)
 	g := db.Group.Create().SetName("g").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
-	session := db.AgentSession.Create().SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
+	session := db.AgentSession.Create().SetCreatedAt(base).SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SaveX(ctx)
 	f := db.Finding.Create().SetGroupID(g.ID).SetAssetID(a.ID).SetKey("service").SetTitle("failed").SaveX(ctx)
 	svc := &Service{DB: db}
 	if err := svc.findingEvidence(ctx, session, f, nil, true, ""); err == nil {
 		t.Fatal("no evidence accepted")
 	}
+	seq := 0
 	mk := func(cmd, status, out string) *ent.Command {
-		created := time.Now()
-		return db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd(cmd).SetStatus(status).SetExitCode(0).SetStdout(out).SetCreatedAt(created).SetCompletedAt(time.Now()).SaveX(ctx)
+		seq++
+		created := base.Add(time.Duration(seq) * time.Second)
+		return db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd(cmd).SetStatus(status).SetExitCode(0).SetStdout(out).SetCreatedAt(created).SetCompletedAt(created.Add(100 * time.Millisecond)).SaveX(ctx)
 	}
 	for _, c := range []*ent.Command{mk("systemctl restart app", "succeeded", "done"), mk("systemctl is-active app", "unknown", "active"), mk("journalctl -n 40", "succeeded", "")} {
 		if err := svc.findingEvidence(ctx, session, f, []uuid.UUID{c.ID}, true, ""); err == nil {
@@ -151,11 +169,15 @@ func TestFindingResolvedRequiresFreshIndependentEvidence(t *testing.T) {
 
 func TestFindingIndependentReviewRequiredAndManualFence(t *testing.T) {
 	ctx, db := testdb.New(t)
+	now, err := clockskew.DBNow(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	g := db.Group.Create().SetName("g").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
-	session := db.AgentSession.Create().SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
+	session := db.AgentSession.Create().SetCreatedAt(now.Add(-10 * time.Second)).SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SaveX(ctx)
 	f := db.Finding.Create().SetGroupID(g.ID).SetAssetID(a.ID).SetKey("service").SetTitle("service failed").SaveX(ctx)
-	c := db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd("systemctl show app.service -p ActiveState").SetCreatedAt(session.CreatedAt).SetStatus("succeeded").SetExitCode(0).SetStdout("ActiveState=active").SetCompletedAt(time.Now()).SaveX(ctx)
+	c := db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd("systemctl show app.service -p ActiveState").SetCreatedAt(now.Add(-5 * time.Second)).SetStatus("succeeded").SetExitCode(0).SetStdout("ActiveState=active").SetCompletedAt(now.Add(-4 * time.Second)).SaveX(ctx)
 	args := []byte(`{"host":"` + a.ID.String() + `","key":"service","title":"recovered","detail":"verified active","severity":"low","status":"resolved","evidence_commands":["` + c.ID.String() + `"]}`)
 	svc := &Service{DB: db}
 	call := func() error {
@@ -165,13 +187,13 @@ func TestFindingIndependentReviewRequiredAndManualFence(t *testing.T) {
 	if err := call(); err == nil || db.Finding.GetX(ctx, f.ID).Status != "open" {
 		t.Fatal("missing independent reviewer closed finding")
 	}
-	svc.ReviewFinding = func(_ context.Context, _ *ent.AgentSession, _ *ent.Finding, _ []*ent.Command) (bool, string, error) {
+	svc.ReviewFinding = func(_ context.Context, _ *ent.AgentSession, _ *ent.Finding, _ []*ent.Command, _ findings.Resolution) (bool, string, error) {
 		return false, "evidence does not cover dependency", nil
 	}
 	if err := call(); err == nil || db.Finding.GetX(ctx, f.ID).Status != "open" {
 		t.Fatal("review rejection closed finding")
 	}
-	svc.ReviewFinding = func(_ context.Context, _ *ent.AgentSession, _ *ent.Finding, _ []*ent.Command) (bool, string, error) {
+	svc.ReviewFinding = func(_ context.Context, _ *ent.AgentSession, _ *ent.Finding, _ []*ent.Command, _ findings.Resolution) (bool, string, error) {
 		db.Finding.UpdateOneID(f.ID).SetStatus("ignored").SetNote("human ignored during review").ExecX(ctx)
 		return true, "active", nil
 	}
@@ -245,14 +267,14 @@ func TestFindingRepairBindsFinalGateRevalidation(t *testing.T) {
 func TestFindingReclaimTemplatesReachGrantAndRequireVerification(t *testing.T) {
 	ctx, db := testdb.New(t)
 	g := db.Group.Create().SetName("g").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
 	session := db.AgentSession.Create().SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SaveX(ctx)
 	f := db.Finding.Create().SetGroupID(g.ID).SetAssetID(a.ID).SetKey("disk-full").SetTitle("磁盘空间不足").SetWorkOwner("ai").SetWorkSessionID(session.ID).SetWorkLeaseUntil(time.Now().Add(time.Minute)).SaveX(ctx)
 	db.Task.Create().SetID(findings.FollowupTask).SetName("follow").SetSchedule("*/30 * * * *").SetPrompt("p").ExecX(ctx)
 	db.TaskRun.Create().SetTaskID(findings.FollowupTask).SetGroupID(g.ID).SetSessionID(session.ID).SetScheduledAt(time.Now()).SetStatus("running").ExecX(ctx)
 	count := 0
 	svc := &Service{DB: db, AuthorizeFindingRepair: func(context.Context, *ent.AgentSession, *ent.Finding, string) error { count++; return nil }, RevalidateFindingRepair: func(context.Context, *ent.AgentSession, *ent.Finding, string) error { return nil }}
-	if _, err := svc.findingExecTarget(ctx, session, a.ID, "apt-get clean", f.ID); err == nil || count != 0 {
+	if _, _, err := svc.findingExecTarget(ctx, session, a.ID, "apt-get clean", f.ID); err == nil || count != 0 {
 		t.Fatal("缺少验证仍预留回收")
 	}
 	svc.RecordFindingProbe = func(context.Context, *ent.AgentSession, *ent.Command) error { return nil }
@@ -260,20 +282,28 @@ func TestFindingReclaimTemplatesReachGrantAndRequireVerification(t *testing.T) {
 		return fmt.Errorf("空间尚未增加")
 	}
 	for _, cmd := range []string{"docker image prune -f", "docker builder prune -f", "apt-get clean", "find -- /srv/cache -xdev -type f -mtime +7 -delete"} {
-		target, err := svc.findingExecTarget(ctx, session, a.ID, cmd, f.ID)
-		if err != nil || target == nil || target.ID != f.ID {
+		target, templated, err := svc.findingExecTarget(ctx, session, a.ID, cmd, f.ID)
+		if err != nil || target == nil || target.ID != f.ID || !templated {
 			t.Fatal(cmd, target, err)
 		}
 	}
 	if count != 4 {
 		t.Fatal("回收模板未走真实授权入口", count)
 	}
+	// 偏离模板写法的回收命令不再拒绝，也不走模板授权：交通用闸门由组黑名单送 AI 审计员
 	for _, cmd := range []string{"apt-get clean; id", "find -- /srv/cache -xdev -type f -mtime +6 -delete", "docker image prune -af"} {
-		if _, err := svc.findingExecTarget(ctx, session, a.ID, cmd, f.ID); err == nil || !strings.Contains(err.Error(), "docker image prune -f") {
-			t.Fatal("非模板命令未拒绝或缺少可用模板提示", err)
+		if target, templated, err := svc.findingExecTarget(ctx, session, a.ID, cmd, f.ID); err != nil || target == nil || templated {
+			t.Fatal("非模板命令应交通用闸门", cmd, templated, err)
 		}
 	}
-	probe := db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd("df -P /").SetCreatedAt(time.Now()).SetStatus("succeeded").SetExitCode(0).SetStdout("fresh probe").SetCompletedAt(time.Now()).SaveX(ctx)
+	if count != 4 {
+		t.Fatal("非模板命令不应走模板授权", count)
+	}
+	now, err := clockskew.DBNow(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd("df -P /").SetCreatedAt(now.Add(-time.Second)).SetStatus("succeeded").SetExitCode(0).SetStdout("fresh probe").SetCompletedAt(now).SaveX(ctx)
 	if err := svc.findingEvidence(ctx, session, f, []uuid.UUID{probe.ID}, true, ""); err == nil || !strings.Contains(err.Error(), "空间尚未增加") {
 		t.Fatal("结案绕过独立回收验证", err)
 	}

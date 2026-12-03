@@ -7,11 +7,18 @@ edition = "2024"
 members = ["ebpf"]
 default-members = ["."]
 
+# 受管主机上的托盘（只显示防护状态），与 agent 共用状态协议（src/status_proto.rs）
+[[bin]]
+name = "openxdr-tray"
+path = "src/tray/main.rs"
+
 [features]
 # eBPF 采集需要 nightly 工具链与 bpf-linker，按需开启；
 # 关闭时 Linux 侧走 netlink proc connector（失败再退轮询），构建不依赖任何外部二进制
 default = []
 ebpf = ["dep:aya", "dep:bytes", "dep:aya-build"]
+# 执行拦截独立于采集；CO-RE 程序用支持 BPF target 的 clang 构建。
+execblock = ["dep:aya"]
 
 [dependencies]
 # 本地事件缓存的批次压缩。只用纯 Rust 后端（miniz_oxide）：CI 要交叉编译到
@@ -35,9 +42,16 @@ tonic = { version = "0.14.6", features = ["tls-ring"] }
 tonic-prost = "0.14.6"
 uuid = { version = "1.24.0", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+# 停止信号的发信号方 pid（siginfo.si_pid）；tokio 自己就用它挂信号，锁文件里已有，不新增依赖树
+signal-hook-registry = "1.4.8"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 aya = { version = "0.13", features = ["async_tokio"], optional = true }
 bytes = { version = "1", optional = true }
+# 托盘（openxdr-tray）：StatusNotifierItem 与桌面通知都走 D-Bus，纯 Rust，不依赖 GTK
+ksni = "0.3"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ferrisetw = "1"
@@ -56,6 +70,11 @@ windows-sys = { version = "0.60", features = [
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_Threading",
+    # 托盘（openxdr-tray）
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

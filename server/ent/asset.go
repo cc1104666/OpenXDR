@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"openxdr/server/ent/asset"
+	"openxdr/server/ent/contact"
 	"strings"
 	"time"
 
@@ -51,6 +52,18 @@ type Asset struct {
 	AgentVersion *string `json:"agent_version,omitempty"`
 	// SilentSince holds the value of the "silent_since" field.
 	SilentSince *time.Time `json:"silent_since,omitempty"`
+	// RetiredAt holds the value of the "retired_at" field.
+	RetiredAt *time.Time `json:"retired_at,omitempty"`
+	// RetiredBy holds the value of the "retired_by" field.
+	RetiredBy *string `json:"retired_by,omitempty"`
+	// RetiredReason holds the value of the "retired_reason" field.
+	RetiredReason *string `json:"retired_reason,omitempty"`
+	// ParkedAt holds the value of the "parked_at" field.
+	ParkedAt *time.Time `json:"parked_at,omitempty"`
+	// ParkedBy holds the value of the "parked_by" field.
+	ParkedBy *string `json:"parked_by,omitempty"`
+	// ParkedReason holds the value of the "parked_reason" field.
+	ParkedReason *string `json:"parked_reason,omitempty"`
 	// HealthProblem holds the value of the "health_problem" field.
 	HealthProblem *string `json:"health_problem,omitempty"`
 	// HealthDropped holds the value of the "health_dropped" field.
@@ -63,6 +76,8 @@ type Asset struct {
 	Cloud json.RawMessage `json:"cloud,omitempty"`
 	// InventoryAt holds the value of the "inventory_at" field.
 	InventoryAt *time.Time `json:"inventory_at,omitempty"`
+	// Containers holds the value of the "containers" field.
+	Containers json.RawMessage `json:"containers,omitempty"`
 	// Software holds the value of the "software" field.
 	Software json.RawMessage `json:"software,omitempty"`
 	// SoftwareAt holds the value of the "software_at" field.
@@ -95,6 +110,12 @@ type Asset struct {
 	AnnotatedFacts *string `json:"annotated_facts,omitempty"`
 	// AnnotateRequestedAt holds the value of the "annotate_requested_at" field.
 	AnnotateRequestedAt *time.Time `json:"annotate_requested_at,omitempty"`
+	// OwnerContactID holds the value of the "owner_contact_id" field.
+	OwnerContactID *uuid.UUID `json:"owner_contact_id,omitempty"`
+	// Location holds the value of the "location" field.
+	Location *string `json:"location,omitempty"`
+	// Notes holds the value of the "notes" field.
+	Notes *string `json:"notes,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the AssetQuery when eager-loading is set.
 	Edges        AssetEdges `json:"edges"`
@@ -109,9 +130,11 @@ type AssetEdges struct {
 	Alerts []*Alert `json:"alerts,omitempty"`
 	// Commands holds the value of the commands edge.
 	Commands []*Command `json:"commands,omitempty"`
+	// OwnerContact holds the value of the owner_contact edge.
+	OwnerContact *Contact `json:"owner_contact,omitempty"`
 	// loadedTypes holds the information for reporting if a
 	// type was loaded (or requested) in eager-loading or not.
-	loadedTypes [3]bool
+	loadedTypes [4]bool
 }
 
 // EventsOrErr returns the Events value or an error if the edge
@@ -141,20 +164,31 @@ func (e AssetEdges) CommandsOrErr() ([]*Command, error) {
 	return nil, &NotLoadedError{edge: "commands"}
 }
 
+// OwnerContactOrErr returns the OwnerContact value or an error if the edge
+// was not loaded in eager-loading, or loaded but was not found.
+func (e AssetEdges) OwnerContactOrErr() (*Contact, error) {
+	if e.OwnerContact != nil {
+		return e.OwnerContact, nil
+	} else if e.loadedTypes[3] {
+		return nil, &NotFoundError{label: contact.Label}
+	}
+	return nil, &NotLoadedError{edge: "owner_contact"}
+}
+
 // scanValues returns the types for scanning values from sql.Rows.
 func (*Asset) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case asset.FieldAgentID, asset.FieldGroupID, asset.FieldZoneID:
+		case asset.FieldAgentID, asset.FieldGroupID, asset.FieldZoneID, asset.FieldOwnerContactID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case asset.FieldIPAddrs, asset.FieldCollectorHealth, asset.FieldSensorHealth, asset.FieldConfig, asset.FieldListening, asset.FieldCloud, asset.FieldSoftware, asset.FieldServiceNotes, asset.FieldEgressNotes, asset.FieldRelationNotes, asset.FieldLockedFields:
+		case asset.FieldIPAddrs, asset.FieldCollectorHealth, asset.FieldSensorHealth, asset.FieldConfig, asset.FieldListening, asset.FieldCloud, asset.FieldContainers, asset.FieldSoftware, asset.FieldServiceNotes, asset.FieldEgressNotes, asset.FieldRelationNotes, asset.FieldLockedFields:
 			values[i] = new([]byte)
 		case asset.FieldHealthDropped, asset.FieldCriticality:
 			values[i] = new(sql.NullInt64)
-		case asset.FieldHostname, asset.FieldOs, asset.FieldOsDisplay, asset.FieldSensorVersion, asset.FieldSensorProblem, asset.FieldAgentVersion, asset.FieldHealthProblem, asset.FieldResponseTier, asset.FieldResponseTierReason, asset.FieldRole, asset.FieldSummary, asset.FieldAnnotationReason, asset.FieldAnnotatedFacts:
+		case asset.FieldHostname, asset.FieldOs, asset.FieldOsDisplay, asset.FieldSensorVersion, asset.FieldSensorProblem, asset.FieldAgentVersion, asset.FieldRetiredBy, asset.FieldRetiredReason, asset.FieldParkedBy, asset.FieldParkedReason, asset.FieldHealthProblem, asset.FieldResponseTier, asset.FieldResponseTierReason, asset.FieldRole, asset.FieldSummary, asset.FieldAnnotationReason, asset.FieldAnnotatedFacts, asset.FieldLocation, asset.FieldNotes:
 			values[i] = new(sql.NullString)
-		case asset.FieldFirstSeen, asset.FieldLastSeen, asset.FieldSensorSeen, asset.FieldSilentSince, asset.FieldHealthDroppedAt, asset.FieldInventoryAt, asset.FieldSoftwareAt, asset.FieldAnnotatedAt, asset.FieldAnnotateRequestedAt:
+		case asset.FieldFirstSeen, asset.FieldLastSeen, asset.FieldSensorSeen, asset.FieldSilentSince, asset.FieldRetiredAt, asset.FieldParkedAt, asset.FieldHealthDroppedAt, asset.FieldInventoryAt, asset.FieldSoftwareAt, asset.FieldAnnotatedAt, asset.FieldAnnotateRequestedAt:
 			values[i] = new(sql.NullTime)
 		case asset.FieldID:
 			values[i] = new(uuid.UUID)
@@ -292,6 +326,48 @@ func (_m *Asset) assignValues(columns []string, values []any) error {
 				_m.SilentSince = new(time.Time)
 				*_m.SilentSince = value.Time
 			}
+		case asset.FieldRetiredAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field retired_at", values[i])
+			} else if value.Valid {
+				_m.RetiredAt = new(time.Time)
+				*_m.RetiredAt = value.Time
+			}
+		case asset.FieldRetiredBy:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field retired_by", values[i])
+			} else if value.Valid {
+				_m.RetiredBy = new(string)
+				*_m.RetiredBy = value.String
+			}
+		case asset.FieldRetiredReason:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field retired_reason", values[i])
+			} else if value.Valid {
+				_m.RetiredReason = new(string)
+				*_m.RetiredReason = value.String
+			}
+		case asset.FieldParkedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field parked_at", values[i])
+			} else if value.Valid {
+				_m.ParkedAt = new(time.Time)
+				*_m.ParkedAt = value.Time
+			}
+		case asset.FieldParkedBy:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field parked_by", values[i])
+			} else if value.Valid {
+				_m.ParkedBy = new(string)
+				*_m.ParkedBy = value.String
+			}
+		case asset.FieldParkedReason:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field parked_reason", values[i])
+			} else if value.Valid {
+				_m.ParkedReason = new(string)
+				*_m.ParkedReason = value.String
+			}
 		case asset.FieldHealthProblem:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field health_problem", values[i])
@@ -335,6 +411,14 @@ func (_m *Asset) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.InventoryAt = new(time.Time)
 				*_m.InventoryAt = value.Time
+			}
+		case asset.FieldContainers:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field containers", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.Containers); err != nil {
+					return fmt.Errorf("unmarshal field containers: %w", err)
+				}
 			}
 		case asset.FieldSoftware:
 			if value, ok := values[i].(*[]byte); !ok {
@@ -453,6 +537,27 @@ func (_m *Asset) assignValues(columns []string, values []any) error {
 				_m.AnnotateRequestedAt = new(time.Time)
 				*_m.AnnotateRequestedAt = value.Time
 			}
+		case asset.FieldOwnerContactID:
+			if value, ok := values[i].(*sql.NullScanner); !ok {
+				return fmt.Errorf("unexpected type %T for field owner_contact_id", values[i])
+			} else if value.Valid {
+				_m.OwnerContactID = new(uuid.UUID)
+				*_m.OwnerContactID = *value.S.(*uuid.UUID)
+			}
+		case asset.FieldLocation:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field location", values[i])
+			} else if value.Valid {
+				_m.Location = new(string)
+				*_m.Location = value.String
+			}
+		case asset.FieldNotes:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field notes", values[i])
+			} else if value.Valid {
+				_m.Notes = new(string)
+				*_m.Notes = value.String
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -479,6 +584,11 @@ func (_m *Asset) QueryAlerts() *AlertQuery {
 // QueryCommands queries the "commands" edge of the Asset entity.
 func (_m *Asset) QueryCommands() *CommandQuery {
 	return NewAssetClient(_m.config).QueryCommands(_m)
+}
+
+// QueryOwnerContact queries the "owner_contact" edge of the Asset entity.
+func (_m *Asset) QueryOwnerContact() *ContactQuery {
+	return NewAssetClient(_m.config).QueryOwnerContact(_m)
 }
 
 // Update returns a builder for updating this Asset.
@@ -570,6 +680,36 @@ func (_m *Asset) String() string {
 		builder.WriteString(v.Format(time.ANSIC))
 	}
 	builder.WriteString(", ")
+	if v := _m.RetiredAt; v != nil {
+		builder.WriteString("retired_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	if v := _m.RetiredBy; v != nil {
+		builder.WriteString("retired_by=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.RetiredReason; v != nil {
+		builder.WriteString("retired_reason=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.ParkedAt; v != nil {
+		builder.WriteString("parked_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	if v := _m.ParkedBy; v != nil {
+		builder.WriteString("parked_by=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.ParkedReason; v != nil {
+		builder.WriteString("parked_reason=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
 	if v := _m.HealthProblem; v != nil {
 		builder.WriteString("health_problem=")
 		builder.WriteString(*v)
@@ -595,6 +735,9 @@ func (_m *Asset) String() string {
 		builder.WriteString("inventory_at=")
 		builder.WriteString(v.Format(time.ANSIC))
 	}
+	builder.WriteString(", ")
+	builder.WriteString("containers=")
+	builder.WriteString(fmt.Sprintf("%v", _m.Containers))
 	builder.WriteString(", ")
 	builder.WriteString("software=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Software))
@@ -664,6 +807,21 @@ func (_m *Asset) String() string {
 	if v := _m.AnnotateRequestedAt; v != nil {
 		builder.WriteString("annotate_requested_at=")
 		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	if v := _m.OwnerContactID; v != nil {
+		builder.WriteString("owner_contact_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.Location; v != nil {
+		builder.WriteString("location=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.Notes; v != nil {
+		builder.WriteString("notes=")
+		builder.WriteString(*v)
 	}
 	builder.WriteByte(')')
 	return builder.String()

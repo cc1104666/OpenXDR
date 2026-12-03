@@ -216,6 +216,31 @@ func TestScopeLabSkipsProductionSource(t *testing.T) {
 	}
 }
 
+// 控制台开关：关闭时不做新处置，打开后下一轮按配置的范围生效
+func TestConsoleSwitch(t *testing.T) {
+	f := setup(t)
+	src := f.host(t, "range", "10.1.1.170", nil, "")
+	app := f.host(t, "app", "10.1.1.50", nil, "")
+	f.spray(t, src, "10.1.1.170", app)
+	e := f.engine(ScopeLab)
+	e.Config = &Store{DB: f.client}
+	if err := e.Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.client.Containment.Query().CountX(f.ctx); n != 0 {
+		t.Fatalf("默认关闭不应处置：%d", n)
+	}
+	if err := e.Config.Save(f.ctx, Config{Enabled: true, Scope: ScopeAll}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.received("app"); len(got) != 1 || got[0].Target != "10.1.1.170" {
+		t.Fatalf("开启并放开到 all 后应封锁来源：%v", got)
+	}
+}
+
 // 核心来源（跑着 openxdr-server）：不隔离；受害方也是核心时不封，免得两台平台节点互相切断
 func TestCoreSourceNeverPartitionsControlPlane(t *testing.T) {
 	f := setup(t)
@@ -451,6 +476,22 @@ func TestOwnOperationsAreNotContained(t *testing.T) {
 	}
 }
 
+// 已知自动化来源上出现反弹 shell：运维不会这样做，钥匙或来源已经失守，照样处置
+func TestTrustedSourceDoesNotExemptReverseShell(t *testing.T) {
+	f := setup(t)
+	web := f.host(t, "web", "10.1.1.183", nil, "")
+	shell := `{"activity_id":99,"process":{"pid":31337,"name":"bash","file":{"path":"/usr/bin/bash"}},` +
+		`"stdio_socket":{"fd":0,"protocol":"tcp"},"dst_endpoint":{"ip":"203.0.113.9","port":4444}}`
+	al := f.alertOn(t, web, RuleShellStdio, 1007, "", shell)
+	f.client.Alert.UpdateOneID(al.ID).SetAutomationID(uuid.New()).ExecX(f.ctx)
+	if err := f.engine(ScopeAll).Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.received("web"); len(got) != 2 || got[0].Kind != pb.CommandKind_KILL_PROCESS {
+		t.Fatalf("可信来源上的反弹 shell 应照样处置：%v", got)
+	}
+}
+
 // 人工解除：下发恢复动作；解除之前的证据（包括同一批的另一条告警）不再触发同一处置，之后的新证据照样触发
 func TestManualLiftSticksUntilNewEvidence(t *testing.T) {
 	f := setup(t)
@@ -622,11 +663,11 @@ func TestKillFollowsInPlaceExec(t *testing.T) {
 
 // 到期复核：模型说解除才解除；说续期就续一个租约；认不出就续一小时尽快再问；满 7 天不再问，直接解除
 func TestExpiryReview(t *testing.T) {
-	var answer string
+	answer, finish := "", "stop"
 	calls := 0
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": answer}}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": answer}, "finish_reason": finish}}})
 	}))
 	t.Cleanup(llm.Close)
 
@@ -666,6 +707,17 @@ func TestExpiryReview(t *testing.T) {
 		t.Fatalf("认不出的输出续一小时：%+v", c)
 	}
 
+	// 回复被截断：就算里面有完整的解除结论也不采用，同样续一小时
+	answer, finish = `{"decision":"lift","reason":"来源已清理"} 不过`, "length"
+	f.now = f.now.Add(2 * time.Hour)
+	if err := e.Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if c := block(); c.State != entcontainment.StateActive || !c.ExpiresAt.Equal(f.now.Add(time.Hour)) || len(f.received("web")) != 0 {
+		t.Fatalf("截断的解除结论不应采用：%+v", c)
+	}
+
+	finish = "stop"
 	answer = `{"decision":"lift","reason":"租约期间没有新告警，来源已清理"}`
 	f.now = f.now.Add(2 * time.Hour)
 	if err := e.Tick(f.ctx); err != nil {
@@ -850,5 +902,186 @@ func TestClassifyFailurePidfdDoesNotFalsePositiveOnEpermOrEnosys(t *testing.T) {
 	gone := "进程不存在或无法打开 pidfd: No such process (os error 3)"
 	if cause := classifyFailure("kill_process", "failed", &gone); !strings.Contains(cause, "目标已消失") {
 		t.Fatalf("pidfd ESRCH (No such process) 应被判定为目标已退出: %s", cause)
+	}
+}
+
+// 复核事实只看本租约期：上一期的命中不再带着；租约前就在例行出现的规则（cron 之类）不算攻击迹象
+func TestReviewFactsCoverThisPeriodWithoutBackground(t *testing.T) {
+	f := setup(t)
+	src := f.host(t, "range", "10.1.1.170", tierPtr(entasset.ResponseTierLab), "")
+	v := f.host(t, "web", "10.1.1.183", nil, "")
+	alertAt := func(rule string, ts, last time.Time) {
+		f.client.Alert.Create().SetRuleID(rule).SetSeverity(3).SetAssetID(v.ID).SetTs(ts).SetLastTs(last).SaveX(f.ctx)
+	}
+	start := f.now
+	alertAt("hourly-cron", start.Add(-3*24*time.Hour), start.Add(48*time.Hour))
+	f.spray(t, src, "10.1.1.170", v)
+	e := f.engine(ScopeLab)
+	if err := e.Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	block := f.client.Containment.Query().Where(entcontainment.KindEQ("block_network")).OnlyX(f.ctx)
+	alertAt("first-period", start.Add(time.Hour), start.Add(time.Hour))
+	f.now = start.Add(49 * time.Hour)
+	alertAt("this-period", f.now.Add(-time.Hour), f.now.Add(-time.Hour))
+	// 已研判良性的例行巡检不算攻击迹象
+	benign := f.client.Incident.Create().SetGraph(json.RawMessage(`{}`)).SetStatus("triaged").
+		SetAiVerdict(json.RawMessage(`{"verdict":"benign"}`)).SetTriagedAt(f.now).SaveX(f.ctx)
+	f.client.Alert.Create().SetRuleID("asset-inventory").SetSeverity(4).SetAssetID(v.ID).SetIncidentID(benign.ID).
+		SetTs(f.now.Add(-2 * time.Hour)).SetLastTs(f.now.Add(-2 * time.Hour)).SaveX(f.ctx)
+
+	facts, err := e.reviewFacts(f.ctx, block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !facts.Now.Equal(f.now) || !facts.PeriodStart.Equal(f.now.Add(-24*time.Hour)) {
+		t.Fatalf("事实要带当前时间与本期起点：%v %v", facts.Now, facts.PeriodStart)
+	}
+	if len(facts.HostAlerts) != 1 || facts.HostAlerts[0].Rule != "this-period" {
+		t.Fatalf("只应剩本期的新告警：%+v", facts.HostAlerts)
+	}
+}
+
+// 容器逃逸：只隔离发起逃逸的容器；核心资产记跳过不下发；QEMU 虚拟机进程不算容器
+func TestContainerEscapeIsolatesOnlyThatContainer(t *testing.T) {
+	f := setup(t)
+	server := `[{"process":"openxdr-server","port":8081}]`
+	lab := f.host(t, "raid-server-test", "10.1.1.192", tierPtr(entasset.ResponseTierLab), "")
+	core := f.host(t, "openxdr-node1", "10.1.1.198", nil, server)
+	pve := f.host(t, "pve1", "10.1.1.2", tierPtr(entasset.ResponseTierLab), "")
+	escape := func(name, runtime string) string {
+		return `{"process":{"pid":4242,"name":"nsenter","file":{"path":"/usr/bin/nsenter"},"cmd_line":"nsenter -t 1 -n true"},` +
+			`"container":{"runtime":"` + runtime + `","uid":"e09c4b52ae02","name":"` + name + `"}}`
+	}
+	f.alertOn(t, lab, RuleContainerEscape, 1007, "", escape("metis-dispatch", "docker"))
+	f.alertOn(t, core, RuleReleaseAgent, 1007, "", escape("openxdr-ha-patroni-1", "docker"))
+	f.alertOn(t, pve, RuleContainerEscape, 1007, "", escape("vm-101", "qemu"))
+	if err := f.engine(ScopeAll).Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := f.received("raid-server-test")
+	if len(got) != 1 || got[0].Kind != pb.CommandKind_ISOLATE_CONTAINER || got[0].Target != "e09c4b52ae02" {
+		t.Fatalf("应只隔离发起逃逸的容器：%v", got)
+	}
+	if got := f.received("openxdr-node1"); len(got) != 0 {
+		t.Fatalf("核心资产上的容器不自动隔离：%v", got)
+	}
+	skipped := f.client.Containment.Query().Where(entcontainment.AssetIDEQ(core.ID)).OnlyX(f.ctx)
+	if skipped.State != entcontainment.StateSkipped || !strings.Contains(skipped.Reason, "核心资产") {
+		t.Fatalf("核心资产要留一条跳过的决定，说明为什么没处置：%+v", skipped)
+	}
+	if got := f.received("pve1"); len(got) != 0 {
+		t.Fatalf("QEMU 虚拟机进程不是容器：%v", got)
+	}
+}
+
+// 反弹 shell：结束进程并在本机封锁对端；核心资产只告警
+func TestReverseShellKillsProcessAndBlocksPeer(t *testing.T) {
+	f := setup(t)
+	server := `[{"process":"openxdr-server","port":8081}]`
+	web := f.host(t, "web", "10.1.1.183", nil, "")
+	core := f.host(t, "openxdr-node1", "10.1.1.198", nil, server)
+	shell := `{"activity_id":99,"process":{"pid":31337,"name":"bash","file":{"path":"/usr/bin/bash"},"cmd_line":"bash -i"},` +
+		`"stdio_socket":{"fd":0,"protocol":"tcp"},"src_endpoint":{"ip":"10.1.1.183","port":50000},"dst_endpoint":{"ip":"203.0.113.9","port":4444}}`
+	f.alertOn(t, web, RuleShellStdio, 1007, "", shell)
+	f.alertOn(t, core, RuleShellStdio, 1007, "", shell)
+	if err := f.engine(ScopeAll).Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := f.received("web")
+	if len(got) != 2 || got[0].Kind != pb.CommandKind_KILL_PROCESS || got[0].Pid != 31337 ||
+		got[1].Kind != pb.CommandKind_BLOCK_NETWORK || got[1].Target != "203.0.113.9" {
+		t.Fatalf("应结束反弹 shell 并封锁对端：%v", got)
+	}
+	if got := f.received("openxdr-node1"); len(got) != 0 {
+		t.Fatalf("核心资产只告警：%v", got)
+	}
+	if n := f.client.Containment.Query().Where(entcontainment.AssetIDEQ(core.ID), entcontainment.StateEQ(entcontainment.StateSkipped)).CountX(f.ctx); n != 2 {
+		t.Fatalf("核心资产上的两条处置都应记为跳过：%d", n)
+	}
+}
+
+// 触发告警所在事件在处置之后按误报结案：处置随之解除，不等租约；按 closed 结案的不动
+func TestFalsePositiveClosureLiftsContainment(t *testing.T) {
+	for _, status := range []string{"false_positive", "closed"} {
+		t.Run(status, func(t *testing.T) {
+			f := setup(t)
+			gw := f.host(t, "gateway", "10.1.1.100", nil, "")
+			shell := `{"activity_id":99,"process":{"pid":31337,"name":"bash","file":{"path":"/usr/bin/bash"}},` +
+				`"stdio_socket":{"fd":0,"protocol":"tcp"},"dst_endpoint":{"ip":"203.0.113.9","port":1922}}`
+			al := f.alertOn(t, gw, RuleShellStdio, 1007, "", shell)
+			e := f.engine(ScopeAll)
+			if err := e.Tick(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.received("gateway")
+			block := f.client.Containment.Query().Where(entcontainment.KindEQ("block_network")).OnlyX(f.ctx)
+			if block.IncidentID != nil {
+				t.Fatal("前提：快路径处置时告警还没进事件")
+			}
+			// 告警之后才进事件，研判后结案
+			inc := f.client.Incident.Create().SetGraph([]byte(`{}`)).SetStatus(status).SetResolvedAt(f.now.Add(time.Minute)).SaveX(f.ctx)
+			f.client.Alert.UpdateOneID(al.ID).SetIncidentID(inc.ID).ExecX(f.ctx)
+			if err := e.Tick(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := f.received("gateway")
+			if status == "closed" {
+				if len(got) != 0 {
+					t.Fatalf("按 closed 结案不该解除：%v", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Kind != pb.CommandKind_UNBLOCK_NETWORK {
+				t.Fatalf("误报结案应下发 unblock：%v", got)
+			}
+			if c := f.client.Containment.GetX(f.ctx, block.ID); c.LiftedBy == nil || *c.LiftedBy != ClearedActor {
+				t.Fatalf("应记成误报结案解除：%+v", c)
+			}
+			if err := e.Tick(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.received("gateway"); len(got) != 0 {
+				t.Fatalf("解除只下发一次：%v", got)
+			}
+		})
+	}
+}
+
+// 封锁目标是已登记的管理通道：照样结束进程、照样告警，只是不封这个地址，免得把所有人的运维连接一起断掉
+func TestManagedChannelIsNotBlocked(t *testing.T) {
+	f := setup(t)
+	web := f.host(t, "web", "10.1.1.183", nil, "")
+	f.client.Fact.Create().SetKind("channel").SetSubject("192.168.206.0/24").SetContent("VPN 运维通道出口").SetCreatedBy("admin").ExecX(f.ctx)
+	shell := `{"activity_id":99,"process":{"pid":31337,"name":"sh","file":{"path":"/bin/sh"}},` +
+		`"stdio_socket":{"fd":0,"protocol":"tcp"},"dst_endpoint":{"ip":"192.168.206.253","port":51022}}`
+	f.alertOn(t, web, RuleShellStdio, 1007, "", shell)
+	if err := f.engine(ScopeAll).Tick(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := f.received("web")
+	if len(got) != 1 || got[0].Kind != pb.CommandKind_KILL_PROCESS {
+		t.Fatalf("只应结束进程、不封通道：%v", got)
+	}
+	c := f.client.Containment.Query().Where(entcontainment.KindEQ("block_network")).OnlyX(f.ctx)
+	if c.State != entcontainment.StateSkipped || !strings.Contains(c.Reason, "已登记的管理通道") {
+		t.Fatalf("封锁应记为跳过并写明原因：%s %s", c.State, c.Reason)
+	}
+}
+
+// 桥接网络的 compose 部署：宿主机只看得到 docker-proxy，按容器名认平台节点，一律核心
+func TestServerContainerIsCore(t *testing.T) {
+	f := setup(t)
+	h := f.host(t, "yuesheng", "10.9.0.5", nil, `[{"port":8081,"process":"docker-proxy"}]`)
+	if tier, _, err := EffectiveTier(f.ctx, f.client, h); err != nil || tier != TierProduction {
+		t.Fatal("前提：只有 docker-proxy 时认不出", tier, err)
+	}
+	h = f.client.Asset.UpdateOne(h).SetContainers([]byte(`[{"name":"openxdr-server-1","addrs":["172.18.0.3"],"runtime":"docker"}]`)).SaveX(f.ctx)
+	if tier, why, err := EffectiveTier(f.ctx, f.client, h); err != nil || tier != TierCore {
+		t.Fatal("跑着 openxdr-server 容器的主机应是核心", tier, why, err)
+	}
+	h = f.client.Asset.UpdateOne(h).SetContainers([]byte(`[{"name":"openxdr-serverless","runtime":"docker"}]`)).SaveX(f.ctx)
+	if tier, _, _ := EffectiveTier(f.ctx, f.client, h); tier == TierCore {
+		t.Fatal("名字只是前缀相近的容器不算")
 	}
 }

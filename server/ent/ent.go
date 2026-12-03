@@ -15,9 +15,14 @@ import (
 	"openxdr/server/ent/assetlink"
 	"openxdr/server/ent/auditlog"
 	"openxdr/server/ent/beaconbaseline"
+	"openxdr/server/ent/changerecord"
+	"openxdr/server/ent/changerecordasset"
+	"openxdr/server/ent/changesource"
 	"openxdr/server/ent/command"
 	"openxdr/server/ent/commandpolicy"
+	"openxdr/server/ent/contact"
 	"openxdr/server/ent/containment"
+	"openxdr/server/ent/customrule"
 	"openxdr/server/ent/decoydeployment"
 	"openxdr/server/ent/decoyenginerelease"
 	"openxdr/server/ent/decoyobservation"
@@ -25,6 +30,7 @@ import (
 	"openxdr/server/ent/enrolltoken"
 	"openxdr/server/ent/event"
 	"openxdr/server/ent/externalticket"
+	"openxdr/server/ent/fact"
 	"openxdr/server/ent/finding"
 	"openxdr/server/ent/group"
 	"openxdr/server/ent/groupmember"
@@ -39,15 +45,21 @@ import (
 	"openxdr/server/ent/integrationsubscription"
 	"openxdr/server/ent/integrationtoken"
 	"openxdr/server/ent/intel"
+	"openxdr/server/ent/intent"
 	"openxdr/server/ent/ipinfo"
 	"openxdr/server/ent/memory"
 	"openxdr/server/ent/processbaseline"
+	"openxdr/server/ent/question"
 	"openxdr/server/ent/report"
 	"openxdr/server/ent/reportread"
 	"openxdr/server/ent/session"
 	"openxdr/server/ent/sessionmessage"
 	"openxdr/server/ent/setting"
+	"openxdr/server/ent/sshkeybaseline"
+	"openxdr/server/ent/sshkeyobservation"
 	"openxdr/server/ent/sshlogin"
+	"openxdr/server/ent/standingrule"
+	"openxdr/server/ent/standingrulerun"
 	"openxdr/server/ent/suppression"
 	"openxdr/server/ent/task"
 	"openxdr/server/ent/taskrun"
@@ -131,9 +143,14 @@ func checkColumn(t, c string) error {
 			assetlink.Table:               assetlink.ValidColumn,
 			auditlog.Table:                auditlog.ValidColumn,
 			beaconbaseline.Table:          beaconbaseline.ValidColumn,
+			changerecord.Table:            changerecord.ValidColumn,
+			changerecordasset.Table:       changerecordasset.ValidColumn,
+			changesource.Table:            changesource.ValidColumn,
 			command.Table:                 command.ValidColumn,
 			commandpolicy.Table:           commandpolicy.ValidColumn,
+			contact.Table:                 contact.ValidColumn,
 			containment.Table:             containment.ValidColumn,
+			customrule.Table:              customrule.ValidColumn,
 			decoydeployment.Table:         decoydeployment.ValidColumn,
 			decoyenginerelease.Table:      decoyenginerelease.ValidColumn,
 			decoyobservation.Table:        decoyobservation.ValidColumn,
@@ -141,6 +158,7 @@ func checkColumn(t, c string) error {
 			enrolltoken.Table:             enrolltoken.ValidColumn,
 			event.Table:                   event.ValidColumn,
 			externalticket.Table:          externalticket.ValidColumn,
+			fact.Table:                    fact.ValidColumn,
 			finding.Table:                 finding.ValidColumn,
 			group.Table:                   group.ValidColumn,
 			groupmember.Table:             groupmember.ValidColumn,
@@ -156,14 +174,20 @@ func checkColumn(t, c string) error {
 			integrationsubscription.Table: integrationsubscription.ValidColumn,
 			integrationtoken.Table:        integrationtoken.ValidColumn,
 			intel.Table:                   intel.ValidColumn,
+			intent.Table:                  intent.ValidColumn,
 			memory.Table:                  memory.ValidColumn,
 			processbaseline.Table:         processbaseline.ValidColumn,
+			question.Table:                question.ValidColumn,
 			report.Table:                  report.ValidColumn,
 			reportread.Table:              reportread.ValidColumn,
+			sshkeybaseline.Table:          sshkeybaseline.ValidColumn,
+			sshkeyobservation.Table:       sshkeyobservation.ValidColumn,
 			sshlogin.Table:                sshlogin.ValidColumn,
 			session.Table:                 session.ValidColumn,
 			sessionmessage.Table:          sessionmessage.ValidColumn,
 			setting.Table:                 setting.ValidColumn,
+			standingrule.Table:            standingrule.ValidColumn,
+			standingrulerun.Table:         standingrulerun.ValidColumn,
 			suppression.Table:             suppression.ValidColumn,
 			task.Table:                    task.ValidColumn,
 			taskrun.Table:                 taskrun.ValidColumn,

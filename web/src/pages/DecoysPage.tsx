@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, App, Button, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Table, Tag, Typography } from 'antd'
 import { useState } from 'react'
 import { Link } from 'react-router'
-import { fetchDecoyInstallStatus, installDecoy, fetchHostCredentials, fetchAssets, fetchDecoyProfiles, fetchDecoys, registerDecoy, revokeDecoy, type DecoyDeployment, type DecoyKind, issueDecoyToken, fetchDecoyObservations, reviewDecoyObservation } from '../api'
+import { fetchDeceptionConfig, fetchDecoyInstallStatus, installDecoy, fetchHostCredentials, fetchAssets, fetchDecoyProfiles, fetchDecoys, registerDecoy, revokeDecoy, type DecoyDeployment, type DecoyKind, issueDecoyToken, fetchDecoyObservations, reviewDecoyObservation } from '../api'
 import { useSession } from '../app/session'
 import { Ago } from '../components/Ago'
 import { HostLink } from '../components/HostLink'
@@ -15,8 +15,22 @@ import { useI18n, type MsgKey } from '../i18n'
 const runtimeErrors: Record<string, MsgKey> = { delivery_failed: 'deceptionDeliveryFailed', platform_unavailable: 'deceptionPlatformUnavailable', startup_failed: 'deceptionStartupFailed', pending_on_stop: 'deceptionPendingOnStop' }
 
 export function DecoysPage() {
-  const { group } = useSession()
+  const { group, isAdmin } = useSession()
   const { t } = useI18n()
+  const cfg = useQuery({ queryKey: ['deception-config'], queryFn: fetchDeceptionConfig, staleTime: 60_000 })
+  if (cfg.isPending) return <Page title={t('navDecoys')}>{null}</Page>
+  if (!cfg.data?.enabled) {
+    return (
+      <Page title={t('navDecoys')}>
+        <Alert
+          type="info"
+          showIcon
+          title={t('deceptionDisabledTitle')}
+          description={isAdmin ? <Link to="/settings?tab=features">{t('deceptionDisabledAdminHint')}</Link> : t('deceptionDisabledHint')}
+        />
+      </Page>
+    )
+  }
   return group ? <GroupDecoys key={group.id} groupId={group.id} /> : <Page title={t('navDecoys')}><Alert title={t('noGroups')} type="info" /></Page>
 }
 
@@ -47,7 +61,7 @@ function GroupDecoys({ groupId }: { groupId: string }) {
   const kind = Form.useWatch('kind', form) ?? 'ssh'
   const rows = useQuery({ queryKey: ['ssh-decoys', groupId, offset], queryFn: () => fetchDecoys(groupId, offset), refetchInterval: 15000 })
   const profiles = useQuery({ queryKey: ['ssh-decoy-profiles'], queryFn: fetchDecoyProfiles })
-  const assets = useQuery({ queryKey: ['assets'], queryFn: fetchAssets, enabled: open })
+  const assets = useQuery({ queryKey: ['assets'], queryFn: () => fetchAssets(), enabled: open })
   const refresh = () => client.invalidateQueries({ queryKey: ['ssh-decoys', groupId] })
   const onError = (e: Error) => message.error(errText(e, t))
   const review = useMutation({ mutationFn: (observation: string) => reviewDecoyObservation(observing!, observation), onError, onSuccess: () => { void client.invalidateQueries({ queryKey: ['decoy-observations'] }); void client.invalidateQueries({ queryKey: ['incidents'] }); void client.invalidateQueries({ queryKey: ['stats'] }) } })
@@ -104,7 +118,7 @@ function GroupDecoys({ groupId }: { groupId: string }) {
       {assets.isError && <LoadError error={assets.error} onRetry={() => assets.refetch()} />}
       <Form form={form} layout="vertical" initialValues={{ kind: 'ssh', profile: 'decoy', port: 2222 }} onFinish={v => { if (!create.isPending) create.mutate({ ...v, port: v.kind === 'file' || v.kind === 'shell' ? 0 : v.port, resource: v.kind === 'file' ? v.resource : v.kind === 'shell' ? 'simulated-shell' : '' }) }} disabled={create.isPending}>
         <Form.Item name="assetId" label={t('thHostname')} rules={[{ required: true }]}><Select showSearch optionFilterProp="label" loading={assets.isFetching} options={(assets.data ?? []).filter(a => a.groupId === groupId).map(a => ({ value: a.id, label: a.hostname }))} /></Form.Item>
-        <Form.Item name="kind" label={t('decoysKind')} rules={[{ required: true }]}><Select onChange={value => form.setFieldsValue({ port: value === 'http' ? 18080 : 2222, resource: 'README.md' })} options={['ssh', 'http', 'file', 'shell'].map(value => ({ value, label: value === 'http' ? 'HTTP / HTML' : value.toUpperCase() }))} /></Form.Item>
+        <Form.Item name="kind" label={t('decoysKind')} rules={[{ required: true }]}><Select onChange={value => form.setFieldsValue({ port: value === 'http' ? 18080 : 2222, resource: 'README.md', profile: profiles.data?.find(p => p.kind === value)?.id })} options={['ssh', 'http', 'file', 'shell'].map(value => ({ value, label: value === 'http' ? 'HTTP / HTML' : value.toUpperCase() }))} /></Form.Item>
         <Form.Item name="profile" label={t('decoysProfile')} rules={[{ required: true }]}><Select options={(profiles.data ?? []).filter(p => p.kind === kind).map(p => ({ value: p.id, label: t(p.id === 'decoy' ? 'decoysIdentify' : p.id === 'pause' ? 'decoysPause' : 'decoysPadding') }))} /></Form.Item>
         {profile && <Typography.Paragraph type="secondary">{profile.template} · {t(kind !== 'ssh' ? 'decoysUntested' : profile.id === 'decoy' ? 'decoysIdentifyHint' : profile.id === 'pause' ? 'decoysPauseHint' : 'decoysPaddingHint')}</Typography.Paragraph>}
         {(kind === 'ssh' || kind === 'http') && <Form.Item name="port" label={t('decoysPort')} rules={[{ required: true }, { type: 'integer', min: 1, max: 65535 }]}><InputNumber min={1} max={65535} precision={0} /></Form.Item>}

@@ -13,6 +13,7 @@ package sigma
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -22,6 +23,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,6 +158,8 @@ type Rule struct {
 	digest        string // 编译时读取的原文哈希，避免版本指纹与加载内容发生竞态
 	ID            string
 	Title         string
+	// TitleEn 规则原文标题；有中文译名（titles.zh.json）时 Title 换成译名，原文留在这里给英文界面
+	TitleEn string
 	// Author 规则作者。社区规则（DRL 1.1）要求基于命中产生的消息保留作者，告警、规则页与通知都带上
 	Author   string
 	Severity int16
@@ -164,6 +168,8 @@ type Rule struct {
 	// Signal 信号规则（openxdr_signal: true）：只作时序规则的输入，命中不单独产生告警。
 	// Evaluate 不返回它，只有 EvaluateSignals 返回，未启用时序检测时完全不生效。
 	Signal bool
+	// Custom 控制台维护的自定义规则（Overlay），不来自规则目录
+	Custom bool
 	// ATT&CK 标签，来自 Sigma tags。不影响匹配，用于覆盖矩阵
 	Tactics    []string
 	Techniques []string
@@ -230,7 +236,8 @@ func flatten(v any) string {
 			sb.WriteString(t)
 			sb.WriteByte('\n')
 		default:
-			fmt.Fprintf(&sb, "%v\n", t)
+			sb.WriteString(scalar(t))
+			sb.WriteByte('\n')
 		}
 	}
 	walk(v)
@@ -277,10 +284,11 @@ func (m matcher) match(value, lower string) bool {
 }
 
 // fieldTest：值列表是 OR（带 |all 修饰符时为 AND），expectNull 表示字段必须缺失。
+// patterns 每项是一个原始取值展开出的变体（windash），变体之间恒为 OR。
 type fieldTest struct {
 	path       []string
 	cacheIndex int
-	patterns   []matcher
+	patterns   [][]matcher
 	expectNull bool
 	matchAll   bool
 }
@@ -297,8 +305,8 @@ func (t fieldTest) matchesValue(value, lower string, ok bool) bool {
 	if !ok {
 		return false
 	}
-	for _, p := range t.patterns {
-		if p.match(value, lower) {
+	for _, variants := range t.patterns {
+		if anyMatch(variants, value, lower) {
 			if !t.matchAll {
 				return true
 			}
@@ -307,6 +315,15 @@ func (t fieldTest) matchesValue(value, lower string, ok bool) bool {
 		}
 	}
 	return t.matchAll
+}
+
+func anyMatch(variants []matcher, value, lower string) bool {
+	for _, p := range variants {
+		if p.match(value, lower) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t fieldTest) matchesContext(c *evalCtx) bool {
@@ -342,8 +359,17 @@ func resolve(raw map[string]any, path []string) (string, bool) {
 	case string:
 		return v, true
 	default:
-		return fmt.Sprint(v), true
+		return scalar(v), true
 	}
+}
+
+// scalar 非字符串标量转文本。JSON 数字解出来是 float64，fmt 会把 1234567 写成 1.234567e+06，
+// 与规则里的 1234567 等值比较就对不上
+func scalar(v any) string {
+	if f, ok := v.(float64); ok {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return fmt.Sprint(v)
 }
 
 // engineState 一次加载的全部规则与索引。热重载时整体原子替换，
@@ -435,8 +461,14 @@ func loadState(dir string) (*engineState, Report) {
 	report := Report{ByClass: map[int]int{}, Skipped: map[string][]string{}}
 
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
 			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "benign-chains" {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if ext := filepath.Ext(path); ext != ".yml" && ext != ".yaml" {
 			return nil
@@ -460,8 +492,34 @@ func loadState(dir string) (*engineState, Report) {
 		slog.Warn("Sigma 规则目录不可读", "dir", dir, "err", err)
 		report.Skipped["规则目录读取失败"] = append(report.Skipped["规则目录读取失败"], err.Error())
 	}
+	translate(s.rules, loadTitles(dir))
 	s.index()
 	return s, report
+}
+
+// titlesFile 规则标题中文译名（规则 ID → 中文）。社区规则按许可原样保留文件，译名单独放，同步上游不会冲掉
+const titlesFile = "titles.zh.json"
+
+// loadTitles 读不到或格式不对就不翻译：规则照常加载，只是显示原文标题
+func loadTitles(dir string) map[string]string {
+	b, err := os.ReadFile(filepath.Join(dir, titlesFile))
+	if err != nil {
+		return nil
+	}
+	var titles map[string]string
+	if err := json.Unmarshal(b, &titles); err != nil {
+		slog.Warn("规则中文译名文件格式错误，使用原文标题", "file", titlesFile, "err", err)
+		return nil
+	}
+	return titles
+}
+
+func translate(rules []*Rule, titles map[string]string) {
+	for _, r := range rules {
+		if t := strings.TrimSpace(titles[r.ID]); t != "" && t != r.Title {
+			r.TitleEn, r.Title = r.Title, t
+		}
+	}
 }
 
 // Watch 周期扫描规则目录，文件集合或修改时间变化时整体重载并原子切换。
@@ -502,7 +560,13 @@ func (e *Engine) Watch(ctx context.Context, dir string, interval time.Duration) 
 func dirFingerprint(dir string) string {
 	h := sha256.New()
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == "benign-chains" {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if ext := filepath.Ext(path); ext != ".yml" && ext != ".yaml" {
@@ -518,6 +582,9 @@ func dirFingerprint(dir string) string {
 		_, _ = h.Write([]byte{0})
 		return nil
 	})
+	if body, err := os.ReadFile(filepath.Join(dir, titlesFile)); err == nil {
+		_, _ = h.Write(body)
+	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
@@ -528,6 +595,7 @@ func classify(err error) string {
 		"暂不支持统计型条件", "暂不支持关键字列表 selection",
 		"暂不支持的 selection 类型", "缺少 detection 段", "缺少 condition",
 		"缺少 id 和 title", "condition 有多余 token", "condition 意外结束", "缺少右括号",
+		"condition 引用了不存在的 selection", "condition 聚合没有匹配任何 selection",
 		"未知修饰符",
 	} {
 		if strings.Contains(msg, prefix) {
@@ -656,17 +724,26 @@ const RuleControlPlaneChange = "xdr:control-plane-change"
 // RuleCoreAgentSilent 跑着 OpenXDR server 的核心节点上 agent 不再上报：拿下节点后先停 agent 是常见动作。逻辑在 internal/selfwatch
 const RuleCoreAgentSilent = "xdr:core-agent-silent"
 
+// RuleAgentStopped agent 被单独停止后一直没回来：停止前最后一次上报带了停止告知（谁、什么信号、系统状态）且不是主机关机。
+// ATT&CK：defense-evasion，T1562.001（关防护）。逻辑在 internal/liveness
+const RuleAgentStopped = "xdr:agent-stopped"
+
 // RuleAuditTamper 审计链断开：已封存的审计被改或被删。逻辑在 internal/auditchain
 const RuleAuditTamper = "xdr:audit-tamper"
 
+// RuleNewSSHKey SSH 钥匙盘点合成检测：已有盘点基线的资产上新出现 SSH 授权钥匙。逻辑在 internal/sshkeys
+const RuleNewSSHKey = "xdr:new-ssh-key"
+
 var syntheticTitles = map[string]string{
-	RuleAuditTamper:        "Audit Log Tampered (审计记录被改或被删)",
-	RuleControlPlaneChange: "OpenXDR Control Plane Config Changed (平台控制面配置被改)",
-	RuleCoreAgentSilent:    "Core Node Agent Silent (平台节点 agent 停止上报)",
-	RuleBruteforceSuccess:  "Brute Force Success (多次失败后登录成功)",
-	RuleLateralSpray:       "Internal Lateral Password Spray (纳管主机对多台纳管主机口令喷洒)",
-	RuleNewProcess:         "New Process First Seen (新进程首次出现)",
-	RuleBeacon:             "Periodic Beacon to New Destination (新出现的周期外联)",
+	RuleAuditTamper:        "审计记录被改或被删",
+	RuleControlPlaneChange: "平台控制面配置被改",
+	RuleCoreAgentSilent:    "平台节点 agent 停止上报",
+	RuleAgentStopped:       "agent 被停止",
+	RuleBruteforceSuccess:  "多次失败后登录成功（爆破得手）",
+	RuleLateralSpray:       "纳管主机对多台纳管主机口令喷洒",
+	RuleNewProcess:         "新进程首次出现",
+	RuleBeacon:             "新出现的周期外联",
+	RuleNewSSHKey:          "SSH 授权钥匙新增",
 }
 
 // AuthorOf 规则作者，没有写或规则已不在返回空
@@ -694,11 +771,11 @@ func intelTitle(ruleID string) string {
 	if !ok || !strings.HasPrefix(ruleID, "intel:") || value == "" {
 		return ""
 	}
-	label := map[string]string{"ip": "IP", "domain": "Domain", "hash": "File Hash"}[kind]
+	label := map[string]string{"ip": "IP", "domain": "域名", "hash": "文件哈希"}[kind]
 	if label == "" {
 		return ""
 	}
-	return fmt.Sprintf("Threat Intel Match: %s %s (威胁情报命中)", label, value)
+	return fmt.Sprintf("威胁情报命中：%s %s", label, value)
 }
 
 func compileFile(path string) (*Rule, error) {
@@ -834,7 +911,7 @@ func compileSelection(value any) (selection, error) {
 				continue
 			}
 			// 标量元素即关键字，不限字段全文匹配
-			kw, err := buildMatcher(fmt.Sprint(item), map[string]bool{"contains": true})
+			kw, err := buildMatcher(fmt.Sprint(item), keywordMods)
 			if err != nil {
 				return selection{}, err
 			}
@@ -843,7 +920,7 @@ func compileSelection(value any) (selection, error) {
 		return sel, nil
 
 	case string:
-		kw, err := buildMatcher(v, map[string]bool{"contains": true})
+		kw, err := buildMatcher(v, keywordMods)
 		if err != nil {
 			return selection{}, err
 		}
@@ -894,7 +971,7 @@ func compileFieldTest(key string, value any) (fieldTest, error) {
 		values = []any{value}
 	}
 	for _, v := range values {
-		text := fmt.Sprint(v)
+		text := scalar(v)
 		if mapped, ok := translate[strings.ToLower(text)]; ok {
 			text = mapped
 		}
@@ -902,13 +979,15 @@ func compileFieldTest(key string, value any) (fieldTest, error) {
 		if mods["windash"] {
 			variants = windash(text)
 		}
+		matchers := make([]matcher, 0, len(variants))
 		for _, variant := range variants {
 			p, err := buildMatcher(variant, mods)
 			if err != nil {
 				return fieldTest{}, err
 			}
-			t.patterns = append(t.patterns, p)
+			matchers = append(matchers, p)
 		}
+		t.patterns = append(t.patterns, matchers)
 	}
 	return t, nil
 }
@@ -938,6 +1017,9 @@ var knownModifiers = map[string]bool{
 	// 正则标志：本引擎的正则本来就不区分大小写，i 无需处理；m、s 照常生效
 	"i": true, "m": true, "s": true,
 }
+
+// keywordMods 关键字 selection 的匹配方式。keyword 不在 knownModifiers 里，规则写不出来，只供引擎内部区分
+var keywordMods = map[string]bool{"contains": true, "keyword": true}
 
 // windashChars Windows 命令行参数的前缀可以写成 - 或 /，还有人用各种长破折号绕过检测
 var windashChars = []string{"-", "/", "–", "—", "―"}
@@ -999,6 +1081,11 @@ func buildMatcher(value string, mods map[string]bool) (matcher, error) {
 	default:
 		escaped = "^" + escaped + "$"
 	}
-	re, err := regexp.Compile("(?i)" + escaped)
+	// s：字段值里的 * 要能跨过命令行、脚本块里的换行；关键字搜的平铺串以换行分隔字段，不能跨
+	flags := "(?is)"
+	if mods["keyword"] {
+		flags = "(?i)"
+	}
+	re, err := regexp.Compile(flags + escaped)
 	return matcher{kind: matchRegex, re: re}, err
 }

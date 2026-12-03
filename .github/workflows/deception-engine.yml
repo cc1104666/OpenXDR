@@ -11,6 +11,7 @@ permissions:
 jobs:
   native:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v7
@@ -37,6 +38,7 @@ jobs:
     # 当前上游为 UNLICENSED；确认分发授权后由仓库管理员开启发布。
     if: vars.DYGK_DISTRIBUTION_AUTHORIZED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: write
@@ -54,10 +56,24 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
           REVISION: ${{ github.sha }}
+          REF: ${{ github.ref }}
         run: |
           owner=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')
-          echo "tag=ghcr.io/$owner/openxdr-deception:$REVISION" >> "$GITHUB_OUTPUT"
-          echo "latest=ghcr.io/$owner/openxdr-deception:latest" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/$owner/openxdr-deception:$REVISION"
+            # 安装编排默认拉 :latest；tag 发布同步推送版本标签与 :latest，从 master 手动触发更新 :latest
+            case "$REF" in
+              refs/tags/dygk-v*)
+                echo "ghcr.io/$owner/openxdr-deception:${GITHUB_REF_NAME}"
+                echo "ghcr.io/$owner/openxdr-deception:latest"
+                ;;
+              refs/heads/master)
+                echo "ghcr.io/$owner/openxdr-deception:latest"
+                ;;
+            esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -69,6 +85,6 @@ jobs:
           push: true
           secrets: |
             dygk_upstream_token=${{ secrets.DYGK_UPSTREAM_TOKEN }}
-          tags: |
-            ${{ steps.image.outputs.tag }}
-            ${{ steps.image.outputs.latest }}
+          tags: ${{ steps.image.outputs.tags }}
+          cache-from: type=gha,scope=deception
+          cache-to: type=gha,mode=max,scope=deception

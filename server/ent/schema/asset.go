@@ -48,6 +48,16 @@ func (Asset) Fields() []ent.Field {
 		field.String("agent_version").Optional().Nillable(),
 		// 失联起始时刻：已发过失联通知，恢复后清空。避免同一次失联反复通知
 		field.Time("silent_since").Optional().Nillable(),
+		// 下线：主机已退役。记录与历史证据都保留，agent 与探针接不进来、不再下发指令，列表默认不显示；
+		// 用接入令牌重新接入或在控制台恢复即取消
+		field.Time("retired_at").Optional().Nillable(),
+		field.String("retired_by").Optional().Nillable(),
+		field.Text("retired_reason").Optional().Nillable(),
+		// 停机保留：管理员确认主机按计划关机保留（测试机按需开机等），静默/失联类检测与待办不再为它产生、
+		// Pi 不再跟进它，取消后恢复；与下线不同，agent 证书与 agent_id 保留，列表照常可见
+		field.Time("parked_at").Optional().Nillable(),
+		field.String("parked_by").Optional().Nillable(),
+		field.Text("parked_reason").Optional().Nillable(),
 		// 采集健康通知：已通知过的问题签名（降级的采集器、缓存写不进、丢事件），变了才再通知，恢复后清空
 		field.String("health_problem").Optional().Nillable(),
 		// 上一轮看到的丢弃累计数与最后一次超过阈值的时刻：丢事件是一阵一阵的，超阈值后持续一小时才算恢复
@@ -58,6 +68,8 @@ func (Asset) Fields() []ent.Field {
 		field.JSON("listening", json.RawMessage{}).Optional(),
 		field.JSON("cloud", json.RawMessage{}).Optional(),
 		field.Time("inventory_at").Optional().Nillable(),
+		// 本机容器（docker、LXC 等有独立网络的）与它们的地址，agent 随清单上报；图谱据此把容器地址归到这台主机
+		field.JSON("containers", json.RawMessage{}).Optional(),
 		// 软件清单：agent 上报的发行版与已装包（OCSF 5020），由 assetmap 物化，漏洞匹配读它
 		field.JSON("software", json.RawMessage{}).Optional(),
 		field.Time("software_at").Optional().Nillable(),
@@ -87,6 +99,12 @@ func (Asset) Fields() []ent.Field {
 		field.String("annotated_facts").Optional().Nillable(),
 		// 人工点了「重新标注」，下一轮优先处理
 		field.Time("annotate_requested_at").Optional().Nillable(),
+		// 资产负责人（同组联系人，迁组/退组时清空，删除联系人时 ON DELETE SET NULL）
+		field.UUID("owner_contact_id", uuid.UUID{}).Optional().Nillable(),
+		// 地理位置（人工填写；为空时展示层可回退云元数据里的地域）
+		field.String("location").MaxLen(128).Optional().Nillable(),
+		// 管理员备注
+		field.Text("notes").Optional().Nillable(),
 	}
 }
 
@@ -95,5 +113,9 @@ func (Asset) Edges() []ent.Edge {
 		edge.To("events", Event.Type),
 		edge.To("alerts", Alert.Type),
 		edge.To("commands", Command.Type),
+		edge.From("owner_contact", Contact.Type).
+			Ref("assets").
+			Field("owner_contact_id").
+			Unique(),
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"entgo.io/ent/dialect/sql"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sort"
@@ -19,9 +20,13 @@ import (
 	"time"
 
 	"openxdr/server/ent"
+	"openxdr/server/ent/approval"
+	entcommand "openxdr/server/ent/command"
 	"openxdr/server/ent/decoyobservation"
 	"openxdr/server/ent/event"
 	"openxdr/server/ent/session"
+	"openxdr/server/internal/authevents"
+	"openxdr/server/internal/commandgate"
 	"openxdr/server/internal/eventpart"
 	"openxdr/server/internal/temporal"
 )
@@ -74,6 +79,11 @@ func (j *Janitor) Run(ctx context.Context) {
 				} else if n > 0 {
 					slog.Info("清理无引用时序归档", "deleted", n)
 				}
+				if n, err := authevents.Prune(ctx, j.SQL, time.Now().Add(-j.Retention)); err != nil {
+					slog.Error("清理过期认证物化事件失败", "err", err)
+				} else if n > 0 {
+					slog.Info("清理过期认证物化事件", "deleted", n)
+				}
 			}
 			// 时序诊断缺口按自身的诊断保留期清理（R6），与 RETENTION_DAYS 无关：
 			// swap 移出热表的事件的 gap 不随事件退役 / 删除走
@@ -89,6 +99,18 @@ func (j *Janitor) Run(ctx context.Context) {
 					slog.Info("清理过期诱饵观察", "deleted", n)
 				}
 			}
+			// 过期审批收口：异步提议没有等待方，等待方随进程退出时也来不及改状态，
+			// 不收口就会一直挂在待审批里（Decide 早已拒绝过期审批）
+			if n, err := j.expireApprovals(ctx, time.Now()); err != nil {
+				slog.Error("收口过期审批失败", "err", err)
+			} else if n > 0 {
+				slog.Info("收口过期审批", "expired", n)
+			}
+			if n, err := j.settleCommands(ctx, time.Now()); err != nil {
+				slog.Error("收口没有回执的指令失败", "err", err)
+			} else if n > 0 {
+				slog.Warn("长时间没有回执的指令已记为结果未知", "commands", n)
+			}
 			// 过期会话是纯垃圾：认证早已拒绝它们，行却一直躺在表里
 			if n, err := j.DB.Session.Delete().
 				Where(session.ExpiresAtLT(time.Now())).
@@ -99,6 +121,22 @@ func (j *Janitor) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (j *Janitor) expireApprovals(ctx context.Context, now time.Time) (int, error) {
+	return j.DB.Approval.Update().
+		Where(approval.StatusIn(approval.StatusPending, approval.StatusApproved), approval.ExpiresAtLTE(now)).
+		SetStatus(approval.StatusExpired).
+		Save(ctx)
+}
+
+// settleCommands 把过了 UnsettledWindow 仍没有回执的指令记为结果未知：下发途中节点重启或数据库切主会让它们
+// 一直停在 pending / sent。只改状态、不重发，也不写完成时间；agent 之后补交的回执照样能覆盖 unknown
+func (j *Janitor) settleCommands(ctx context.Context, now time.Time) (int, error) {
+	return j.DB.Command.Update().
+		Where(entcommand.StatusIn("pending", "sent"), entcommand.CreatedAtLT(now.Add(-commandgate.UnsettledWindow))).
+		SetStatus("unknown").SetDetail("超过 24 小时没有收到回执，执行结果未知；不会自动重发").
+		Save(ctx)
 }
 
 // retireGuard 是时序证据可能引用的最老事件年龄：最大窗口 24 小时加迟到余量，再留一小时处理耗时。
@@ -200,12 +238,18 @@ func (j *Janitor) sweepDay(ctx context.Context, day, cutoff time.Time) (int, err
 	lo, hi := day, day.AddDate(0, 0, 1)
 	total := 0
 	for {
+		if err := verifyLockTxAlive(ctx, lockTx); err != nil {
+			return total, err
+		}
 		ids, err := j.DB.Event.Query().
 			Where(event.TsGTE(lo), event.TsLT(hi), event.TsLT(cutoff),
 				event.Not(event.HasAlerts()), withoutTemporalEvidence).
 			Limit(batchSize).
 			IDs(ctx)
 		if err != nil || len(ids) == 0 {
+			return total, err
+		}
+		if err := verifyLockTxAlive(ctx, lockTx); err != nil {
 			return total, err
 		}
 		n, err := j.DB.Event.Delete().Where(event.IDIn(ids...), event.TsLT(cutoff)).Exec(ctx)
@@ -215,7 +259,7 @@ func (j *Janitor) sweepDay(ctx context.Context, day, cutoff time.Time) (int, err
 		}
 		// 不足一批说明已清完，避免空转
 		if len(ids) < batchSize {
-			return total, nil
+			return total, lockTx.Commit()
 		}
 		// 让出时间片，别把连接池和 CPU 占满
 		select {
@@ -224,6 +268,14 @@ func (j *Janitor) sweepDay(ctx context.Context, day, cutoff time.Time) (int, err
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+func verifyLockTxAlive(ctx context.Context, tx *stdsql.Tx) error {
+	var one int
+	if err := tx.QueryRowContext(ctx, `SELECT 1`).Scan(&one); err != nil {
+		return fmt.Errorf("生命周期锁事务已失效: %w", err)
+	}
+	return nil
 }
 
 // sweepBatched 是无 *sql.DB 部署的原有清理路径（整批选删，无生命周期锁），
@@ -257,11 +309,11 @@ func (j *Janitor) sweepBatched(ctx context.Context, cutoff time.Time) (int, erro
 	}
 }
 
-// retireExpired 是 Run 里退役步骤的包装：先取到期日子的同日生命周期排他锁，再跑
-// eventpart.Retire（R1/R2）。
+// retireExpired 是 Run 里退役步骤的包装：按 UTC 日升序逐日取该日的生命周期排他锁，
+// 在锁内只退役这一天（eventpart.Retire 以次日零点为上界，R1/R2）。
 //
-// Retire 自己不取生命周期锁（裸语义供测试与在线迁移直接使用）；janitor 把「上界不晚于
-// cutoff 的日分区」按 UTC 日升序取齐事务级排他锁，在锁内跑完整个 Retire 再释放：
+// Retire 自己不取生命周期锁（裸语义供测试与在线迁移直接使用）；janitor 对「上界不晚于
+// cutoff 的日分区」每天开一个短事务取锁、跑完当天的 Retire 即释放，不让锁事务跨多日空闲：
 //   - 与当日引用写入者（共享锁）互斥：退役复制 pinned 集合（PinnedIDs）期间不会再有新
 //     alert / evidence 指向将被丢弃的行，复制出的证据集合在删除前不再变化；
 //   - 与 restore（会话级排他锁）、swap（重写事务排他锁）互斥：不会穿进 restore 的块间隙
@@ -277,6 +329,21 @@ func (j *Janitor) retireExpired(ctx context.Context, cutoff time.Time) (int, int
 	if len(days) == 0 {
 		return eventpart.Retire(ctx, j.SQL, cutoff)
 	}
+	// 逐日短锁退役：既保持升序锁序，又避免多日分区退役期间锁事务长时间 idle in transaction 被服务端断连
+	var totalN int
+	var totalDropped int64
+	for _, day := range days {
+		n, dropped, err := j.retireOneDay(ctx, day)
+		totalN += n
+		totalDropped += dropped
+		if err != nil {
+			return totalN, totalDropped, err
+		}
+	}
+	return totalN, totalDropped, nil
+}
+
+func (j *Janitor) retireOneDay(ctx context.Context, day time.Time) (int, int64, error) {
 	tx, err := j.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
@@ -285,10 +352,13 @@ func (j *Janitor) retireExpired(ctx context.Context, cutoff time.Time) (int, int
 	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '`+eventpart.LockTimeout+`'`); err != nil {
 		return 0, 0, err
 	}
-	if err := eventpart.LifecycleLockExclusive(ctx, tx, days...); err != nil {
+	if err := eventpart.LifecycleLockExclusive(ctx, tx, day); err != nil {
 		return 0, 0, err
 	}
-	n, dropped, err := eventpart.Retire(ctx, j.SQL, cutoff)
+	if err := verifyLockTxAlive(ctx, tx); err != nil {
+		return 0, 0, err
+	}
+	n, dropped, err := eventpart.Retire(ctx, j.SQL, day.AddDate(0, 0, 1))
 	if err != nil {
 		return n, dropped, err
 	}

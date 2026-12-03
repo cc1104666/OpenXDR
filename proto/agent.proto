@@ -11,6 +11,8 @@ service AgentService {
   rpc Register(RegisterRequest) returns (RegisterResponse);
   // 独立状态通道，不进入事件积压队列。
   rpc ReportHealth(HealthRequest) returns (HealthAck);
+  // SSH 授权钥匙盘点快照（仅指纹、账号、选项与注释，不含公钥原文）。
+  rpc ReportSSHKeys(ReportSSHKeysRequest) returns (ReportSSHKeysResponse);
   // 客户端流式上报事件，一条长连接批量推
   rpc ReportEvents(stream AgentEvent) returns (ReportAck);
   // 双向流：agent 保持连接等待指令，执行完把结果回传。
@@ -45,7 +47,8 @@ message Command {
   string cmd = 7;
   uint32 timeout_ms = 8;
   // BLOCK_NETWORK / UNBLOCK_NETWORK：IP、网段（CIDR）或域名；QUARANTINE_FILE / RESTORE_FILE：文件绝对路径；
-  // DISABLE_ACCOUNT / ENABLE_ACCOUNT：本机账号名；ISOLATE_CONTAINER / UNISOLATE_CONTAINER：容器 ID
+  // DISABLE_ACCOUNT / ENABLE_ACCOUNT：本机账号名；ISOLATE_CONTAINER / UNISOLATE_CONTAINER：容器 ID；
+  // BLOCK_EXECUTION / UNBLOCK_EXECUTION：与目标系统匹配的 Linux / Windows 文件绝对路径
   string target = 9;
   // 签名信封：序列化的 SignedCommand 与 server 指令签名私钥对它的 Ed25519 签名。
   // agent 只执行验签通过的信封里的指令，上面的明文字段仅供 server 内部投递与回写，agent 不采信。
@@ -80,6 +83,10 @@ enum CommandKind {
   // 宿主机与其他容器不受影响；用宿主机网络的容器拒绝执行。仅 Linux
   ISOLATE_CONTAINER = 11;
   UNISOLATE_CONTAINER = 12;
+  // 禁止执行：target 是文件绝对路径。Windows 用 WDAC，Linux 用 BPF LSM + IMA 按内容拒绝执行，
+  // 同一内容的所有拷贝一起拦；Windows 拒绝拦截有效签名文件，Linux 保护系统目录与关键程序。解除按原路径删掉规则。
+  BLOCK_EXECUTION = 13;
+  UNBLOCK_EXECUTION = 14;
 }
 
 message CommandResult {
@@ -154,3 +161,23 @@ message HealthRequest {
   string health_json = 2;
 }
 message HealthAck {}
+
+message SSHAuthorizedKey {
+  string account = 1;           // Linux 账号名
+  string path = 2;              // 授权文件绝对路径
+  string key_type = 3;          // 公钥类型，如 ssh-ed25519、ssh-rsa
+  string fingerprint = 4;       // SHA256:<43位无填充base64>，与 login_session.key_fp 同格式
+  string comment = 5;           // 公钥尾部注释（仅提示，不可信）
+  repeated string options = 6;  // 授权选项，如 from=、command=、cert-authority
+}
+
+message ReportSSHKeysRequest {
+  string agent_id = 1;
+  int64 observed_at_ms = 2;
+  repeated SSHAuthorizedKey keys = 3;
+  // sshd -T 解析出的 AuthorizedKeysCommand 配置（仅记录配置文本，agent 不执行）
+  string authorized_keys_command = 4;
+  string authorized_keys_command_user = 5;
+}
+
+message ReportSSHKeysResponse {}

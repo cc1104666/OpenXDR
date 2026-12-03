@@ -63,8 +63,9 @@ export interface IncidentSummary {
   severity: number
   // 告警主机所在组，逐行判断能否处置
   groupId: string | null
-  // 结案：谁、何时、为什么
+  // 结案：谁、何时、为什么、哪条机制
   resolution: string | null
+  resolutionSource?: string | null
   resolvedBy: string | null
   resolvedAt: string | null
   // AI 的结案建议：人一键采纳（结案仍记在人名下）或忽略
@@ -106,6 +107,8 @@ export interface AlertRow {
   automation?: AutomationRef
   // 来自容器健康检查（同上，只有高危例外）
   healthcheck?: boolean
+  assetId?: string
+  hostname?: string
 }
 
 // 告警或事件标注的运维自动化；watch 为高危例外（仍进研判）
@@ -247,6 +250,15 @@ export async function resolveIncidents(ids: string[], status: 'closed' | 'false_
 
 // 运维待办：巡检 AI 登记与复查；人标已处理或忽略（须写原因，忽略原因会告诉 AI）
 export interface FindingWork {
+  blocker_detail?: string
+  // 等管理员作答时关联的总控问题 Q-xxxxxxxx
+  question?: string
+  repair_command?: string
+  repair_mount?: string
+  retry_at?: string
+  wake_at?: string
+  depends_on?: string[]
+  last_wake_reason?: string
   version?: number
   investigation_attempts?: number
   repair_attempts?: number
@@ -299,6 +311,15 @@ export const fetchFindingsPage = (params: { status?: string; workOwner?: 'ai' | 
 export const setFindingStatus = (id: string, status: string, note?: string) =>
   send('POST', `/api/findings/${id}/status`, { status, note })
 
+export type FindingDecision = {
+  requestId: string; findingId: string; assetId: string; groupId: string; sessionId: string
+  author: string; instruction: string; createdAt: string; expiresAt: string; revoked: boolean
+}
+export const fetchFindingDecision = (id: string) => get<FindingDecision | null>(`/api/findings/${id}/decision`)
+export const delegateFinding = async (id: string, body: { requestId: string; instruction: string; expiresAt: string }): Promise<{ decision: FindingDecision; created: boolean; runError?: string }> =>
+  (await send('POST', `/api/findings/${id}/decision`, body)).json()
+export const revokeFindingDecision = (id: string) => send('DELETE', `/api/findings/${id}/decision`)
+
 // 报告是文件下载：拿到 blob 后用临时链接触发浏览器保存
 export async function downloadReport(id: string, title: string | null): Promise<void> {
   const r = await fetch(`/api/incidents/${id}/report`)
@@ -308,8 +329,10 @@ export async function downloadReport(id: string, title: string | null): Promise<
   const a = document.createElement('a')
   a.href = url
   a.download = `${(title ?? id).replace(/[/\\?%*:|"<>]/g, '-')}.md`
+  document.body.appendChild(a)
   a.click()
-  URL.revokeObjectURL(url)
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export interface CommandRow {
@@ -331,9 +354,6 @@ export interface CommandRow {
   // 这条指令拉起的进程触发的检测（来源已知，不进事件）
   detections?: { ruleId: string; title?: string; author?: string; count: number }[]
 }
-
-export const fetchCommands = (filter: { incidentId?: string; assetId?: string }) =>
-  get<CommandRow[]>(`/api/commands?${new URLSearchParams({ ...filter, view: 'summary' })}`)
 
 export const fetchCommandsPage = (filter: { incidentId?: string; assetId?: string }, page: number, pageSize = 10) =>
   get<{ items: CommandRow[]; total: number }>(`/api/commands?${new URLSearchParams({ ...filter, view: 'summary', page: String(page), pageSize: String(pageSize) })}`)
@@ -392,14 +412,16 @@ export interface Suppression {
   createdAt: string
   ruleId: string
   ruleTitle: string | null
+  builtinKey?: string | null
+  builtinTitle?: string | null
   assetId: string | null
   reason: string | null
   createdBy: string
   expiresAt: string | null
   matchedCount: number
   lastMatchedAt: string | null
-  // active 生效 / proposed AI 提议待 AI 审计员或组管理员批准 / rejected 已拒绝
-  status: 'active' | 'proposed' | 'rejected'
+  // active 生效 / disabled 已停用（内置良性链）/ proposed AI 提议待批准 / rejected 已拒绝
+  status: 'active' | 'disabled' | 'proposed' | 'rejected'
   sessionId: string | null
   reviewedBy: string | null
   reviewedAt: string | null
@@ -421,16 +443,24 @@ export interface SuppressEvidence {
   aiProposals: number
   autoClosed: number
   incidents: { id: string; title?: string; resolvedBy: string; resolvedAt: string; source?: string }[]
+  // ai_benign：按 AI 研判良性的模式生成（另有 aiBenign 个研判良性的未结案事件），只能由人批准
+  basis?: 'ai_benign'
+  aiBenign?: number
 }
 
 export interface SuppressCondition {
   field: string
-  op: 'equals' | 'contains' | 'endswith'
-  value: string
+  op: 'equals' | 'contains' | 'startswith' | 'endswith' | 'in' | 'not_contains' | 'regex'
+  value?: string
+  values?: string[]
+  group?: number
 }
 
 export const reviewSuppression = (id: string, decision: 'approve' | 'reject') =>
   send('POST', `/api/suppressions/${id}/review`, { decision })
+
+export const setSuppressionEnabled = (id: string, enabled: boolean) =>
+  send('PATCH', `/api/suppressions/${id}`, { enabled })
 
 // reason：agent 活性检测判定通道开着却持续收不到事件时给出（只跟着 degraded），文字由 agent 生成；
 // rebuilds：本轮静默里已自动重建几次仍未恢复（只跟着 reason）；recoveries：静默后靠自动重建恢复的累计次数
@@ -445,6 +475,8 @@ export interface SensorHealthSnapshot {
   bootId: string; sequence: number; reportedUnixMs: number; receivedAt: string
   iface: string; backend: 'afpacket' | 'afxdp'; workers: number; workersAlive: number
   packets: number; flows: number; kernelDrops: number; queueDrops: number
+  // TLS 重组预算打满、放弃证书解析的流数；为 0 或旧版探针不带
+  tlsBudgetExhausted?: number
   // 每秒包数、每分钟会话数，按上一次快照以来的增量算
   packetRate: number; flowRate: number
   capabilities: Record<string, CollectorCapability>
@@ -468,9 +500,31 @@ export interface Asset {
   sensorVersion?: string | null
   sensorSeen?: string | null
   sensorHealth?: SensorHealthSnapshot | null
+  // 下线：时间、操作人与原因，没下线时为空
+  retiredAt?: string | null
+  retiredBy?: string | null
+  retiredReason?: string | null
+  // 停机保留：管理员确认按计划关机保留，没设时为空
+  parkedAt?: string | null
+  parkedBy?: string | null
+  parkedReason?: string | null
+  // 资产台账与画像摘要字段（列表可选展示；不含负责人邮箱/手机）
+  role?: string | null
+  criticality?: number | null
+  location?: string | null
+  cloudRegion?: string | null
+  notes?: string | null
+  ownerContactId?: string | null
+  ownerContactName?: string | null
+  ownerContactOrg?: string | null
 }
 
-export const fetchAssets = () => get<Asset[]>('/api/assets')
+// 下线的主机默认不列出；retired 为 true 时连同它们一起
+export const fetchAssets = (retired = false) => get<Asset[]>(`/api/assets${retired ? '?retired=1' : ''}`)
+export const retireAsset = (id: string, reason: string) => send('POST', `/api/assets/${id}/retire`, { reason })
+export const restoreAsset = (id: string) => send('POST', `/api/assets/${id}/restore`)
+export const parkAsset = (id: string, reason: string) => send('POST', `/api/assets/${id}/park`, { reason })
+export const unparkAsset = (id: string) => send('POST', `/api/assets/${id}/unpark`)
 
 export interface TemporalGap {
   revision: string
@@ -762,6 +816,318 @@ export const updateTrustedSource = (id: string, body: {
 }) => send('PATCH', `/api/trusted-sources/${encodeURIComponent(id)}`, body)
 export const deleteTrustedSource = (id: string) => send('DELETE', `/api/trusted-sources/${encodeURIComponent(id)}`)
 
+// 自治总控：权威事实（管理员录入，研判当前提引用）与运维意图（登记人声明的操作范围）
+export type FactKind = 'key' | 'channel' | 'asset_role' | 'decision' | 'change'
+export interface Fact {
+  id: string
+  // 研判结论里引用的编号，F-xxxxxxxx
+  ref: string
+  createdAt: string
+  updatedAt: string
+  kind: FactKind
+  subject: string
+  groupId: string | null
+  assetId: string | null
+  hostname?: string
+  holder: string
+  // 持有人的可读名字：集成显示集成名称，用户显示用户名
+  holderName: string
+  shared?: boolean
+  content: string
+  source: string
+  createdBy: string
+  expiresAt: string | null
+  retiredAt: string | null
+  retiredBy: string | null
+  citedCount: number
+  lastCitedAt: string | null
+}
+
+export interface Intent {
+  id: string
+  // I-xxxxxxxx
+  ref: string
+  createdAt: string
+  createdBy: string
+  // 登记人的可读名字
+  createdByName: string
+  keyFingerprint: string
+  sourceAddr: string
+  assetIds: string[]
+  hostnames: string[] | null
+  category: string
+  note: string
+  startsAt: string
+  expiresAt: string
+  endedAt: string | null
+  endedBy: string | null
+  late: boolean
+  active: boolean
+}
+
+export const fetchFacts = (q: { assetId?: string; retired?: boolean } = {}) =>
+  get<Fact[]>(`/api/facts?${new URLSearchParams({ ...(q.assetId ? { assetId: q.assetId } : {}), ...(q.retired ? { retired: '1' } : {}) })}`)
+export async function createFact(body: {
+  kind: FactKind
+  subject: string
+  assetId?: string
+  groupId?: string
+  holder: string
+  shared?: boolean
+  content: string
+  expiresInDays: number
+}): Promise<Fact> {
+  return (await send('POST', '/api/facts', body)).json()
+}
+export const updateFact = (id: string, body: { holder?: string; shared?: boolean; content?: string; expiresInDays?: number }) =>
+  send('PATCH', `/api/facts/${encodeURIComponent(id)}`, body)
+export const retireFact = (id: string) => send('POST', `/api/facts/${encodeURIComponent(id)}/retire`)
+
+export const fetchIntents = (active = false) => get<Intent[]>(`/api/intents${active ? '?active=1' : ''}`)
+export async function createIntent(body: {
+  keyFingerprint: string
+  sourceAddr: string
+  assetIds: string[]
+  category: string
+  note: string
+  durationMinutes: number
+  startedAt?: string
+}): Promise<Intent> {
+  return (await send('POST', '/api/intents', body)).json()
+}
+export const endIntent = (id: string) => send('POST', `/api/intents/${encodeURIComponent(id)}/end`)
+
+// 自治总控：SSH 授权钥匙盘点观测与管理员认领
+export interface SSHKeyObservation {
+  id: string
+  assetId: string
+  groupId: string | null
+  hostname: string
+  account: string
+  filePath: string
+  keyType: string
+  fingerprint: string
+  comment: string
+  options: string[]
+  firstSeen: string
+  lastSeen: string
+  lastLoginAt: string | null
+  lastLoginIp?: string
+  usageStatus: 'active' | 'idle'
+  claimStatus: 'claimed' | 'unclaimed'
+  shared?: boolean
+  factRef?: string
+  holder?: string
+  holderName?: string
+  factContent?: string
+  addedByUser?: string
+  addedByIp?: string
+  addedByKeyFp?: string
+  removalApprovalId?: string
+  removalStatus?: string
+}
+
+export interface SSHKeyHostConfig {
+  assetId: string
+  hostname: string
+  authorizedKeysCommand: string
+  authorizedKeysCommandUser?: string
+  lastReportedAt: string
+}
+
+export interface SSHKeysResponse {
+  keys: SSHKeyObservation[]
+  hostConfigs: SSHKeyHostConfig[]
+}
+
+export const fetchSSHKeys = (assetId?: string) =>
+  get<SSHKeysResponse>(`/api/ssh-keys${assetId ? `?${new URLSearchParams({ assetId })}` : ''}`)
+
+export async function claimSSHKey(body: {
+  fingerprint: string
+  holder: string
+  shared?: boolean
+  machine: string
+  purpose: string
+  groupId?: string
+  assetId?: string
+  expiresInDays: number
+}): Promise<Fact> {
+  return (await send('POST', '/api/ssh-keys/claim', body)).json()
+}
+
+export async function proposeSSHKeyRemoval(id: string): Promise<Approval> {
+  return (await send('POST', `/api/ssh-keys/${encodeURIComponent(id)}/propose-removal`)).json()
+}
+export type StandingRuleTier = 'auto' | 'propose' | 'human'
+
+export interface StandingRuleTemplate {
+  key: string
+  name: string
+  conditionSummary: string
+  defaultTier: StandingRuleTier
+  allowedTiers: StandingRuleTier[]
+  defaultWindow?: string
+  defaultCooldownMinutes: number
+  defaultParams?: Record<string, unknown>
+  rollbackHint: string
+  builtin: boolean
+  requiresHostScope?: boolean
+}
+
+export interface StandingRule {
+  id: string
+  ref: string
+  createdAt: string
+  updatedAt: string
+  builtinKey: string
+  name: string
+  conditionSummary: string
+  condition?: Record<string, unknown>
+  actionTemplate: string
+  actionParams?: Record<string, unknown>
+  tier: StandingRuleTier
+  allowedTiers: StandingRuleTier[]
+  rollbackHint: string
+  groupId: string | null
+  groupName?: string
+  assetIds: string[]
+  hostnames?: string[]
+  maintenanceWindow: string
+  cooldownMinutes: number
+  createdBy: string
+  createdByName: string
+  enabled: boolean
+  consecutiveFailures: number
+  degradedAt: string | null
+  degradedReason?: string
+  lastRunAt: string | null
+  lastRunStatus: string
+  hitsToday: number
+  hits30d: number
+  autoToday: number
+}
+
+export interface StandingRuleRun {
+  id: string
+  createdAt: string
+  completedAt: string | null
+  ruleId: string
+  groupId: string
+  assetId: string
+  hostname: string
+  findingId: string | null
+  tier: StandingRuleTier
+  status: string
+  hitSummary: string
+  command: string
+  commandId: string | null
+  approvalId: string | null
+  result: string
+  rollback: string
+}
+
+export const fetchStandingRules = () => get<StandingRule[]>('/api/standing-rules')
+export const fetchStandingRuleTemplates = () => get<StandingRuleTemplate[]>('/api/standing-rules/templates')
+export async function createStandingRule(body: {
+  name: string
+  conditionSummary: string
+  actionTemplate: string
+  actionParams?: Record<string, unknown>
+  tier: StandingRuleTier
+  groupId?: string | null
+  assetIds?: string[]
+  maintenanceWindow?: string
+  cooldownMinutes: number
+  enabled: boolean
+}): Promise<StandingRule> {
+  return (await send('POST', '/api/standing-rules', body)).json()
+}
+export async function updateStandingRule(id: string, body: {
+  name?: string
+  conditionSummary?: string
+  actionParams?: Record<string, unknown>
+  tier?: StandingRuleTier
+  groupId?: string | null
+  clearGroup?: boolean
+  assetIds?: string[]
+  maintenanceWindow?: string
+  cooldownMinutes?: number
+  enabled?: boolean
+}): Promise<StandingRule> {
+  return (await send('PATCH', `/api/standing-rules/${encodeURIComponent(id)}`, body)).json()
+}
+export const deleteStandingRule = (id: string) => send('DELETE', `/api/standing-rules/${encodeURIComponent(id)}`)
+
+// 总控待答问题：子 Agent 与结案审计答不了的归属、授权、策略、权限问题，按主题合并，只有平台管理员在这里作答
+export type QuestionKind = 'owner' | 'authorization' | 'policy' | 'permission'
+export type QuestionSubjectKind = 'key' | 'ip' | 'asset' | 'domain' | 'change' | 'rule' | 'fact'
+export interface QuestionAnswer {
+  choice: string
+  holder?: string
+  content?: string
+  ruleId?: string
+  tier?: StandingRuleTier
+  scope?: string
+  expiresAt?: string
+}
+export interface Question {
+  id: string
+  // Q-xxxxxxxx
+  ref: string
+  createdAt: string
+  updatedAt: string
+  kind: QuestionKind
+  subjectKind: QuestionSubjectKind
+  subject: string
+  subjectLabel: string
+  status: 'open' | 'answered' | 'voided'
+  incidentCount: number
+  findingCount: number
+  askedCount: number
+  answer?: QuestionAnswer
+  answeredBy?: string
+  answeredAt?: string
+  factRef?: string
+  ruleRef?: string
+  ruleId?: string
+  // 域名问题：注册域只用于分组展示；scopes 是可选父域，共享托管、外带、隧道类域为空
+  domainGroup?: string
+  scopes?: string[]
+  // 同一次结案审计拒绝里一并提出的同类待答问题，作答时可一并答掉
+  siblings?: { id: string; ref: string; subjectLabel: string }[]
+}
+export interface QuestionEvidence {
+  at: string
+  source: string
+  incident?: string
+  finding?: string
+  session?: string
+  ref?: string
+  // 可能含攻击者可控的原文，只在控制台显示
+  note?: string
+}
+export interface QuestionDetail extends Question {
+  evidence: QuestionEvidence[]
+  incidents: { id: string; title: string; status: string }[]
+  findings: { id: string; title: string; hostname: string; status: string }[]
+}
+export const fetchQuestions = (status: 'open' | 'answered' | 'voided' = 'open') => get<Question[]>(`/api/questions?status=${status}`)
+export const fetchQuestion = (id: string) => get<QuestionDetail>(`/api/questions/${encodeURIComponent(id)}`)
+export async function answerQuestion(id: string, body: {
+  choice: string
+  scope?: string
+  holder?: string
+  content?: string
+  ruleId?: string
+  tier?: StandingRuleTier
+  expiresInDays?: number
+  siblings?: boolean
+}): Promise<{ factRef?: string; ruleRef?: string; requeuedFindings: number; siblingsAnswered?: number }> {
+  return (await send('POST', `/api/questions/${encodeURIComponent(id)}/answer`, body)).json()
+}
+export const fetchStandingRuleRuns = (id: string) => get<StandingRuleRun[]>(`/api/standing-rules/${encodeURIComponent(id)}/runs`)
+
 export async function createSuppression(body: {
   ruleId: string
   assetId?: string | null
@@ -831,6 +1197,9 @@ export interface EventCoverage {
 }
 
 export interface EventsResult {
+  from: string
+  to: string
+  nextCursor?: string
   items: EventRow[]
   truncated: boolean
   coverage: EventCoverage
@@ -863,6 +1232,15 @@ export const startExplain = async (id: string, lang: string, refresh = false): P
   (await send('POST', `/api/events/${id}/explain?lang=${lang}${refresh ? '&refresh=1' : ''}`)).json()
 
 export const searchEvents = async (params: {
+  srcIp?: string
+  dstIp?: string
+  srcPort?: string
+  dstPort?: string
+  processName?: string
+  commandLine?: string
+  filePath?: string
+  cursor?: string
+  username?: string
   assetId?: string
   q?: string
   source?: string
@@ -875,6 +1253,11 @@ export const searchEvents = async (params: {
   // /api/events 是对象契约 {items, truncated, coverage}：条数截断与覆盖缺口都在响应体里，
   // X-Truncated / X-Archive-Coverage 头只是调试摘要，前端不读
   const qs = new URLSearchParams()
+  for (const key of ['srcIp', 'dstIp', 'srcPort', 'dstPort', 'processName', 'commandLine', 'filePath'] as const) {
+    if (params[key]) qs.set(key, params[key])
+  }
+  if (params.cursor) qs.set('cursor', params.cursor)
+  if (params.username) qs.set('username', params.username)
   if (params.q) qs.set('q', params.q)
   if (params.assetId) qs.set('assetId', params.assetId)
   if (params.source) qs.set('source', params.source)
@@ -910,16 +1293,37 @@ export interface RuleRow {
   references?: string[]
   id: string
   title: string
+  // 规则原文标题（有中文译名时才有），英文界面显示它
+  titleEn?: string
   author?: string
   severity: number
   classUid: number
   product: string
   signal?: boolean
+  custom?: boolean
   ingested: boolean
   source: string
 }
 
 export const fetchRules = () => get<RuleRow[]>('/api/rules')
+
+export interface CustomRule {
+  id: string
+  title: string
+  severity: number
+  enabled: boolean
+  content: string
+  createdBy: string
+  updatedBy: string
+  updatedAt: string
+  error?: string
+}
+export const fetchCustomRules = () => get<CustomRule[]>('/api/custom-rules')
+export const checkCustomRule = async (content: string, hours = 24): Promise<BacktestResult> =>
+  (await send('POST', `/api/custom-rules/check?hours=${hours}`, { content, enabled: true })).json()
+export const saveCustomRule = async (id: string | null, content: string, enabled: boolean): Promise<{ id: string }> =>
+  (await send(id ? 'PUT' : 'POST', id ? `/api/custom-rules/${encodeURIComponent(id)}` : '/api/custom-rules', { content, enabled })).json()
+export const deleteCustomRule = (id: string) => send('DELETE', `/api/custom-rules/${encodeURIComponent(id)}`)
 
 export interface BacktestSample {
   id: string
@@ -966,6 +1370,8 @@ export interface IntelFeed {
   url: string
   severity: number
   enabled: boolean
+  optional: boolean
+  attribution?: string
   count: number
   hits: number
   syncedAt: string | null
@@ -987,11 +1393,18 @@ export async function importIntel(body: {
   source?: string
   severity?: number
   expiresInDays?: number
-}): Promise<{ imported: number; skipped: number }> {
+  replace?: boolean
+}): Promise<{ imported: number; updated: number; skipped: number; revoked: number }> {
   const r = await post('/api/intel/import', body)
   if (!r.ok) await fail(r)
   return r.json()
 }
+
+// 自定义与导入情报按来源分组的条数（以库为准，不含订阅）
+export const fetchIntelSources = () => get<{ source: string; count: number }[]>('/api/intel/sources')
+
+export const revokeIntelSource = async (source: string): Promise<{ revoked: number }> =>
+  (await send('DELETE', `/api/intel?source=${encodeURIComponent(source)}`)).json()
 
 export async function deleteIntel(id: string): Promise<void> {
   const r = await fetch(`/api/intel/${id}`, { method: 'DELETE' })
@@ -1128,14 +1541,14 @@ export type AIProviderPatch = Omit<AIProvider, 'apiKeySet' | 'apiKeyHint'> & { a
 export interface AISettings {
  providers: AIProvider[]
   baseUrl: string; model: string; piModel: string; fallbackModels: string; ptr: boolean; vtAlertMin: number
-  apiKeySet: boolean; apiKeyHint?: string; vtKeySet: boolean; vtKeyHint?: string; abuseCHKeySet: boolean; abuseCHKeyHint?: string
+  threatBookKeySet: boolean; threatBookKeyHint?: string; apiKeySet: boolean; apiKeyHint?: string; vtKeySet: boolean; vtKeyHint?: string; abuseCHKeySet: boolean; abuseCHKeyHint?: string
   source: Record<string, 'console' | 'env'>
   canSaveSecrets: boolean
 }
 // 只发改动的项；密钥传空串表示清空；reset 里的项回到环境变量
 export interface AISettingsPatch {
  providers?: AIProviderPatch[]
-  baseUrl?: string; model?: string; piModel?: string; fallbackModels?: string; ptr?: boolean; vtAlertMin?: number; apiKey?: string; vtKey?: string; abuseCHKey?: string; reset?: string[]
+  baseUrl?: string; model?: string; piModel?: string; fallbackModels?: string; ptr?: boolean; vtAlertMin?: number; apiKey?: string; vtKey?: string; abuseCHKey?: string; threatBookKey?: string; reset?: string[]
 }
 export const fetchAIModels = async (p: AISettingsPatch & { providerId?: string }): Promise<{ models: string[] }> => (await send('POST', '/api/settings/ai/models', p)).json()
 export const fetchAISettings = () => get<AISettings>('/api/settings/ai')
@@ -1237,8 +1650,16 @@ export const createAgentSession = async (body: {
   subjects?: string[]
 }): Promise<AgentSession> => (await send('POST', '/api/agent-sessions', body)).json()
 
-export const fetchSessionMessages = (id: string, afterSeq = 0) =>
-  get<SessionMessage[]>(`/api/agent-sessions/${id}/messages${afterSeq ? `?afterSeq=${afterSeq}` : ''}`)
+// 旧版补证会话把 assistant 的 content 存成了字符串（库里仍有），在这里统一成分段数组，各处都按 PiMessage 用
+const normalizeMessage = (m: SessionMessage): SessionMessage => {
+  const content: unknown = m.content.content
+  return m.content.role === 'assistant' && typeof content === 'string'
+    ? { ...m, content: { ...m.content, content: [{ type: 'text', text: content }] } }
+    : m
+}
+
+export const fetchSessionMessages = async (id: string, afterSeq = 0) =>
+  (await get<SessionMessage[]>(`/api/agent-sessions/${id}/messages${afterSeq ? `?afterSeq=${afterSeq}` : ''}`)).map(normalizeMessage)
 
 // 发消息只是让后台开跑：会话切到 running 就返回，运行不随页面走；进度靠轮询会话与消息
 export const startSessionMessage = (id: string, prompt: string) =>
@@ -1325,7 +1746,7 @@ export async function markReportRead(id: string): Promise<void> {
 }
 
 export async function markAllReportsRead(groupId: string): Promise<void> {
-  const r = await post(`/api/agent-reports/read?groupId=${groupId}`)
+  const r = await post(`/api/agent-reports/read?groupId=${encodeURIComponent(groupId)}`)
   if (!r.ok) await fail(r)
 }
 
@@ -1338,8 +1759,10 @@ export async function downloadAgentPdf(r: AgentReport): Promise<void> {
   const a = document.createElement('a')
   a.href = url
   a.download = `${r.title.replace(/[/\\?%*:|"<>]/g, '-')}.pdf`
+  document.body.appendChild(a)
   a.click()
-  URL.revokeObjectURL(url)
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 // 预设任务：定义在仓库 YAML，界面只能启停与改周期（admin）
@@ -1529,8 +1952,45 @@ export interface AssetProfile {
   annotatedAt?: string | null
   annotateRequestedAt?: string | null
   aiEnabled: boolean
+  groupId?: string | null
+  location?: string | null
+  notes?: string | null
+  ownerContact?: Contact | null
 }
 export type ProfileEdit = { role?: string; summary?: string; criticality?: number; unlock?: string[] }
+export interface Contact {
+  id: string
+  groupId: string
+  name: string
+  email?: string | null
+  phone?: string | null
+  org?: string | null
+  note?: string | null
+  assetCount: number
+  createdAt: string
+  updatedAt: string
+}
+export interface ContactInput {
+  groupId?: string
+  name: string
+  email?: string
+  phone?: string
+  org?: string
+  note?: string
+}
+export interface AssetMetadataEdit {
+  ownerContactId?: string
+  location?: string
+  notes?: string
+}
+export const fetchContacts = (groupId: string) => get<Contact[]>(`/api/contacts?groupId=${encodeURIComponent(groupId)}`)
+export const createContact = async (body: ContactInput & { groupId: string }): Promise<Contact> =>
+  (await send('POST', '/api/contacts', body)).json()
+export const updateContact = async (id: string, body: ContactInput): Promise<Contact> =>
+  (await send('PUT', `/api/contacts/${encodeURIComponent(id)}`, body)).json()
+export const deleteContact = (id: string) => send('DELETE', `/api/contacts/${encodeURIComponent(id)}`)
+export const saveAssetMetadata = (assetId: string, body: AssetMetadataEdit) =>
+  send('PUT', `/api/assets/${encodeURIComponent(assetId)}/metadata`, body)
 
 // groupId 为 all 是全部组视图（仅全局管理员），跨组的连接连成主机到主机
 export const fetchAssetMap = (groupId: string) => get<AssetMap>(`/api/asset-map?groupId=${groupId}`)
@@ -1743,7 +2203,7 @@ export interface TriageRun {
 export const fetchTriageRuns = (id: string, page: number) => get<{ items: TriageRun[]; more: boolean }>(`/api/incidents/${id}/triage-runs?page=${page}`)
 
 // 自主响应：处置决定（执行了的封锁、隔离是租约），见 docs/autonomous-response-design.md
-export type ContainmentState = 'pending' | 'active' | 'expired' | 'executed' | 'lifted' | 'held' | 'skipped' | 'failed' | 'proposed' | 'rejected' | 'proposal_expired'
+export type ContainmentState = 'pending' | 'active' | 'expired' | 'executed' | 'lifted' | 'held' | 'skipped' | 'failed' | 'proposed' | 'declined'
 export interface Containment {
   id: string
   createdAt: string
@@ -1757,10 +2217,8 @@ export interface Containment {
   incidentId: string | null
   // 来源主机在别组时不给名字
   sourceHostname?: string
-  role: 'source' | 'victim' | 'host'
+  role: 'source' | 'victim' | 'host' | 'edge'
   state: ContainmentState
-  reviewable: boolean
-  reviewDeadline?: string
   reason: string
   commandId: string | null
   commandStatus?: string
@@ -1769,6 +2227,7 @@ export interface Containment {
   expiresAt: string | null
   endedAt: string | null
   liftedBy: string | null
+  decidedBy: string | null
   liftable: boolean
 }
 export interface ContainmentStatus {
@@ -1781,9 +2240,107 @@ export interface ContainmentStatus {
   heldLastHour: number
   active: number
   tripped: boolean
+  unavailable?: boolean
+  enabledLocked?: boolean
+  scopeLocked?: boolean
 }
 export const fetchContainments = (page: number, pageSize: number, state: string) =>
   get<{ items: Containment[]; total: number }>(`/api/containments?page=${page}&pageSize=${pageSize}${state ? `&state=${state}` : ''}`)
 export const fetchContainmentStatus = () => get<ContainmentStatus>('/api/containments/status')
+export const saveContainmentConfig = async (enabled: boolean, scope: 'lab' | 'all'): Promise<ContainmentStatus> =>
+  (await send('PUT', '/api/containments/config', { enabled, scope })).json()
 export const liftContainment = (id: string, reason: string) => send('POST', `/api/containments/${id}/lift`, { reason })
-export const reviewContainment = (id: string, approve: boolean) => send('POST', `/api/containments/${id}/review`, { approve })
+export const approveContainment = (id: string) => send('POST', `/api/containments/${id}/approve`)
+export const declineContainment = (id: string, reason: string) => send('POST', `/api/containments/${id}/decline`, { reason })
+
+export interface SyslogStatus {
+  address: string
+  udpListening: boolean
+  tcpListening: boolean
+  udpError?: string
+  tcpError?: string
+  received: number
+  published: number
+  dropped: number
+  failed: number
+  unassigned: number
+  lastReceived: string | null
+}
+export const fetchSyslogStatus = () => get<SyslogStatus>('/api/ingestion/syslog')
+
+export interface ThreatBookResult {
+  provider: 'threatbook'
+  ip: string
+  queriedAt: string
+  expiresAt: string
+  cached: boolean
+  judgments: string[]
+  data: unknown
+}
+export const lookupThreatBook = async (ip: string): Promise<ThreatBookResult> =>
+  (await send('POST', '/api/intel/threatbook/lookup', { ip })).json()
+
+export interface ChangeSourceRow {
+  id: string
+  provider: string
+  name: string
+  repo: string
+  branch: string
+  hasToken: boolean
+  tokenHint: string
+  enabled: boolean
+  sinceCursor: string | null
+  lastSyncedAt: string | null
+  lastAttemptedAt: string | null
+  lastError: string
+  recordCount: number
+  createdBy: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ChangeSourceInput {
+  provider?: string
+  name: string
+  repo: string
+  branch: string
+  token?: string
+  clearToken?: boolean
+  enabled: boolean
+}
+
+export interface ChangeSourcesResponse {
+  vaultConfigured: boolean
+  items: ChangeSourceRow[]
+}
+
+export interface AssetChangeRecordRow {
+  id: string
+  repo: string
+  sha: string
+  shortSha: string
+  committedAt: string
+  author: string
+  title: string
+  body: string
+  fileCount: number
+  files: string[]
+  clues: string[]
+}
+
+export const fetchChangeSources = () => get<ChangeSourcesResponse>('/api/system-integrations/change-sources')
+export const saveChangeSource = async (body: ChangeSourceInput, id?: string): Promise<ChangeSourceRow> =>
+  (await send(id ? 'PUT' : 'POST', id ? `/api/system-integrations/change-sources/${id}` : '/api/system-integrations/change-sources', body)).json()
+export const deleteChangeSource = (id: string) => send('DELETE', `/api/system-integrations/change-sources/${id}`)
+export const syncChangeSource = async (id: string): Promise<{ added: number; source: ChangeSourceRow }> =>
+  (await send('POST', `/api/system-integrations/change-sources/${id}/sync`)).json()
+export const fetchAssetChangeRecords = (assetId: string, limit = 20) =>
+  get<AssetChangeRecordRow[]>(`/api/assets/${assetId}/change-records?limit=${limit}`)
+
+export interface DeceptionFeatureConfig {
+  enabled: boolean
+  locked: boolean
+}
+export const fetchDeceptionConfig = () => get<DeceptionFeatureConfig>('/api/deception/config')
+export const saveDeceptionConfig = async (enabled: boolean): Promise<DeceptionFeatureConfig> =>
+  (await send('PUT', '/api/deception/config', { enabled })).json()

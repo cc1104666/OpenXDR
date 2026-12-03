@@ -1,6 +1,7 @@
 package triage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"openxdr/server/ent"
 	entalert "openxdr/server/ent/alert"
 	entevent "openxdr/server/ent/event"
+	"openxdr/server/internal/clockskew"
 	"openxdr/server/internal/eventsearch"
 )
 
@@ -48,13 +50,20 @@ var investigationTools = []Tool{
 		},"required":["asset_id"]}`),
 }
 
+// 查库的工具 15 秒足够；端点取证要评审、下发并等主机执行完，另给 30 秒
+const toolTimeout, evidenceToolTimeout = 15 * time.Second, 30 * time.Second
+
 // execTool 执行一次工具调用。错误以文本返回给模型而不是中断研判——
 // 模型能理解"查询失败"并继续，半途而废的研判什么都留不下。
 func (e *Engine) execTool(ctx context.Context, name, args string) string {
 	started := time.Now()
 	var failed bool
 	var out any
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	limit := toolTimeout
+	if name == "collect_endpoint_evidence" {
+		limit = evidenceToolTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	defer func() {
 		if run := timingFrom(ctx); run != nil {
@@ -124,6 +133,37 @@ type eventBrief struct {
 	DNSOmitted        []string                   `json:"dns_omitted,omitempty"`
 }
 
+// processRecordBytes 血缘单级原文的上限，与 query_event_raw 精查一致；超过的多半是内联脚本，仍按摘录给出并标记裁剪。
+const processRecordBytes = 4096
+
+// ProcessRecord 血缘里单级进程的原文，去掉 process.parent_process：上一级由它自己的记录给出，
+// 这样每级都能在上限内完整给出命令行、用户、容器与登录会话。超限或不是进程记录返回 nil。
+func ProcessRecord(raw []byte) json.RawMessage {
+	var doc map[string]json.RawMessage
+	var proc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil || json.Unmarshal(doc["process"], &proc) != nil || proc == nil {
+		return nil
+	}
+	delete(proc, "parent_process")
+	doc["process"] = RawJSON(proc)
+	b := RawJSON(doc)
+	if len(b) > processRecordBytes {
+		return nil
+	}
+	return b
+}
+
+// RawJSON 序列化给模型看的原文：不把 < > & 转成 \u003c 之类的转义，模型照抄引用时才能与原值逐字对上
+func RawJSON(v any) json.RawMessage {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(v) != nil {
+		return nil
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
 func (e *Engine) toolQueryEvents(ctx context.Context, args string) (any, error) {
 	var in struct {
 		Keyword string `json:"keyword"`
@@ -150,8 +190,9 @@ func (e *Engine) toolQueryEvents(ctx context.Context, args string) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	until := time.Now().UTC()
-	since := until.Add(-time.Duration(in.Hours) * time.Hour)
+	now := time.Now().UTC()
+	until := now.Add(clockskew.Max)
+	since := now.Add(-time.Duration(in.Hours) * time.Hour)
 	query := func() *ent.EventQuery {
 		return e.DB.Event.Query().Where(entevent.TsGTE(since), entevent.TsLTE(until), scope).WithAsset()
 	}
@@ -212,7 +253,11 @@ func (e *Engine) toolProcessLineage(ctx context.Context, args string) (any, erro
 		if err := e.rememberInvestigationAssets(ctx, ev.Edges.Asset); err != nil {
 			return nil, err
 		}
-		ancestors = append(ancestors, brief(ev))
+		b := brief(ev)
+		if record := ProcessRecord(ev.Raw); record != nil {
+			b.Raw, b.RawTruncated = string(record), false
+		}
+		ancestors = append(ancestors, b)
 		if ev.ParentProcessGUID == nil {
 			break
 		}
@@ -241,7 +286,7 @@ func (e *Engine) toolProcessLineage(ctx context.Context, args string) (any, erro
 	for i, ev := range children {
 		childOut[i] = brief(ev)
 	}
-	return map[string]any{"self_and_ancestors": ancestors, "children": childOut, "status": "ok", "returned": len(ancestors) + len(childOut), "truncated": ancestorTruncated || childTruncated, "ancestors_truncated": ancestorTruncated, "children_truncated": childTruncated, "missing_ancestor": missingAncestor, "coverage": "仅限本事件资产组内已采集并保留的进程记录；血缘缺失不是正常或无父进程的证据"}, nil
+	return map[string]any{"self_and_ancestors": ancestors, "children": childOut, "status": "ok", "returned": len(ancestors) + len(childOut), "truncated": ancestorTruncated || childTruncated, "ancestors_truncated": ancestorTruncated, "children_truncated": childTruncated, "missing_ancestor": missingAncestor, "coverage": "仅限本事件资产组内已采集并保留的进程记录；血缘缺失不是正常或无父进程的证据。self_and_ancestors 每级的 raw 去掉了与上一级重复的 process.parent_process，4096 字节内完整给出，不按列表摘录裁剪；仍超限的才是摘录并标 raw_truncated"}, nil
 }
 
 func (e *Engine) toolHostAlerts(ctx context.Context, args string) (any, error) {
@@ -263,8 +308,9 @@ func (e *Engine) toolHostAlerts(ctx context.Context, args string) (any, error) {
 	if in.Days <= 0 || in.Days > 90 {
 		in.Days = 7
 	}
-	until := time.Now().UTC()
-	since := until.AddDate(0, 0, -in.Days)
+	now := time.Now().UTC()
+	until := now.Add(clockskew.Max)
+	since := now.AddDate(0, 0, -in.Days)
 	rows, err := e.DB.Alert.Query().
 		Where(
 			entalert.AssetIDEQ(assetID),
@@ -355,5 +401,5 @@ func InvestigationContract() string {
 }
 
 func investigationPrompt() string {
-	return systemPrompt + "\n调查工具由服务端绑定当前事件，只能访问该事件资产所在组；未知归属或组外资产会拒绝，查询结果不代表全局数据。\n调查工具能力说明（不代表已执行，建议不得假设未提供的参数或能力）：\n" + InvestigationContract() + "\n服务端建议目录（未指定 verdict 的代码适用于所有结论；指定 verdict 必须匹配）：\n" + ActionContract()
+	return systemPrompt + "\n调查工具由服务端绑定当前事件，只能访问该事件资产所在组；未知归属或组外资产会拒绝，查询结果不代表全局数据。\n调查工具能力说明（不代表已执行，建议不得假设未提供的参数或能力）：\n" + InvestigationContract() + "\n服务端建议目录（未指定 verdict 的代码适用于所有结论；指定 verdict 必须匹配）：\n" + ActionContract() + TimeNote()
 }

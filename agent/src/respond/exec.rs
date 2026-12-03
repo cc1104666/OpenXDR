@@ -14,6 +14,8 @@ use super::{Outcome, Output};
 use crate::pb::{Command, command_result::Status};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// 单条命令允许的最长执行时间（1 小时），防误传极大 timeout_ms 导致子进程永久挂起
+const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
 /// stdout / stderr 各自的保留上限。超出部分照样读掉丢弃，否则刷屏的命令会写满管道卡住
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
@@ -35,6 +37,10 @@ pub async fn run(cmd: &Command) -> Outcome {
         Ok(c) => c,
         Err(e) => return Outcome::failed(format!("启动失败: {e}")),
     };
+    // spawn 后立刻记下 pid（即进程组号）：wait() 回收 sh 之后 child.id() 就成了 None，
+    // 而 `cmd &` 留下的后台进程还占着输出管道，超时时只能靠它整组杀掉。
+    // 组里还有进程活着，进程组号就不会被复用
+    let pgid = child.id();
 
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let collected = tokio::time::timeout(timeout, async {
@@ -43,7 +49,7 @@ pub async fn run(cmd: &Command) -> Outcome {
     .await;
 
     let Ok(((stdout, out_cut), (stderr, err_cut), waited)) = collected else {
-        kill_tree(&mut child).await;
+        kill_tree(&mut child, pgid).await;
         return Outcome::failed(format!("超过 {:?} 未结束，已终止", timeout));
     };
     let code = match waited {
@@ -62,11 +68,11 @@ pub async fn run(cmd: &Command) -> Outcome {
     }
 }
 
-/// 平台给 0 表示没指定，用默认超时。
+/// 平台给 0 表示没指定，用默认超时；非零值封顶 MAX_TIMEOUT（1 小时）
 fn timeout_of(ms: u32) -> Duration {
     match ms {
         0 => DEFAULT_TIMEOUT,
-        ms => Duration::from_millis(ms.into()),
+        ms => Duration::from_millis(ms.into()).min(MAX_TIMEOUT),
     }
 }
 
@@ -102,12 +108,15 @@ fn shell(line: &str) -> Proc {
 }
 
 /// Windows 上只杀 PowerShell 本身，它拉起的子进程不随之结束（原型阶段可接受）。
-async fn kill_tree(child: &mut Child) {
+/// pgid 是 spawn 时记下的 pid：sh 已被回收时组里可能还有后台进程，照样要杀
+async fn kill_tree(child: &mut Child, pgid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = pgid {
         // SAFETY: kill 只读取参数；负 pid 表示整个进程组
         unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
     }
+    #[cfg(not(unix))]
+    let _ = pgid;
     let _ = child.kill().await;
 }
 
@@ -159,12 +168,14 @@ mod tests {
     }
 
     #[test]
-    fn zero_timeout_falls_back_to_default() {
+    fn zero_timeout_falls_back_to_default_and_caps_at_max() {
         assert_eq!(timeout_of(0), DEFAULT_TIMEOUT);
         assert_eq!(timeout_of(1), Duration::from_millis(1));
         assert_eq!(timeout_of(1500), Duration::from_millis(1500));
-        // u32 上限也不溢出，约 49.7 天
-        assert_eq!(timeout_of(u32::MAX), Duration::from_millis(u32::MAX.into()));
+        assert_eq!(timeout_of(3_600_000), MAX_TIMEOUT);
+        // 超出 1 小时上限（含 u32::MAX 约 49.7 天）一律封顶 1 小时，防永久挂起
+        assert_eq!(timeout_of(3_600_001), MAX_TIMEOUT);
+        assert_eq!(timeout_of(u32::MAX), MAX_TIMEOUT);
     }
 
     #[tokio::test]
@@ -306,23 +317,10 @@ mod tests {
         assert!(r.output.truncated);
     }
 
+    /// 等 pid 文件里记的后台进程消失；被 init 收尸前可能短暂停在僵尸态
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn timeout_kills_background_children_too() {
-        let dir = std::env::temp_dir().join(format!("openxdr-exec-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pid_file = dir.join("bg.pid");
-        let mut c = exec(&format!(
-            "sleep 30 & echo $! > {}; wait",
-            pid_file.display()
-        ));
-        c.timeout_ms = 300;
-        let r = run(&c).await;
-        assert_eq!(r.status, Status::Failed);
-        assert!(r.detail.contains("已终止"));
-
-        // 后台 sleep 与 sh 同组，应一并被 SIGKILL；被 init 收尸前可能短暂停在僵尸态
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
+    async fn assert_killed(dir: &std::path::Path, pid_file: &std::path::Path) {
+        let pid = std::fs::read_to_string(pid_file).unwrap();
         let stat = format!("/proc/{}/stat", pid.trim());
         let running = || {
             std::fs::read_to_string(&stat)
@@ -340,7 +338,44 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let alive = running();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
         assert!(!alive, "后台子进程没有随进程组被杀");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_background_children_too() {
+        let dir = std::env::temp_dir().join(format!("openxdr-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("bg.pid");
+        let mut c = exec(&format!(
+            "sleep 30 & echo $! > {}; wait",
+            pid_file.display()
+        ));
+        c.timeout_ms = 300;
+        let r = run(&c).await;
+        assert_eq!(r.status, Status::Failed);
+        assert!(r.detail.contains("已终止"));
+        // 后台 sleep 与 sh 同组，应一并被 SIGKILL
+        assert_killed(&dir, &pid_file).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_background_children_after_shell_exits() {
+        // sh 立刻退出并被 wait() 回收，后台 sleep 仍占着 stdout：超时时 child.id() 已是 None，
+        // 必须按 spawn 时记下的进程组号去杀
+        let dir = std::env::temp_dir().join(format!("openxdr-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("bg.pid");
+        let mut c = exec(&format!(
+            "sleep 30 & echo $! > {}; echo hi",
+            pid_file.display()
+        ));
+        c.timeout_ms = 300;
+        let r = run(&c).await;
+        assert_eq!(r.status, Status::Failed);
+        assert!(r.detail.contains("已终止"));
+        assert_killed(&dir, &pid_file).await;
     }
 }

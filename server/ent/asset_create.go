@@ -10,6 +10,7 @@ import (
 	"openxdr/server/ent/alert"
 	"openxdr/server/ent/asset"
 	"openxdr/server/ent/command"
+	"openxdr/server/ent/contact"
 	"openxdr/server/ent/event"
 	"time"
 
@@ -209,6 +210,90 @@ func (_c *AssetCreate) SetNillableSilentSince(v *time.Time) *AssetCreate {
 	return _c
 }
 
+// SetRetiredAt sets the "retired_at" field.
+func (_c *AssetCreate) SetRetiredAt(v time.Time) *AssetCreate {
+	_c.mutation.SetRetiredAt(v)
+	return _c
+}
+
+// SetNillableRetiredAt sets the "retired_at" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableRetiredAt(v *time.Time) *AssetCreate {
+	if v != nil {
+		_c.SetRetiredAt(*v)
+	}
+	return _c
+}
+
+// SetRetiredBy sets the "retired_by" field.
+func (_c *AssetCreate) SetRetiredBy(v string) *AssetCreate {
+	_c.mutation.SetRetiredBy(v)
+	return _c
+}
+
+// SetNillableRetiredBy sets the "retired_by" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableRetiredBy(v *string) *AssetCreate {
+	if v != nil {
+		_c.SetRetiredBy(*v)
+	}
+	return _c
+}
+
+// SetRetiredReason sets the "retired_reason" field.
+func (_c *AssetCreate) SetRetiredReason(v string) *AssetCreate {
+	_c.mutation.SetRetiredReason(v)
+	return _c
+}
+
+// SetNillableRetiredReason sets the "retired_reason" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableRetiredReason(v *string) *AssetCreate {
+	if v != nil {
+		_c.SetRetiredReason(*v)
+	}
+	return _c
+}
+
+// SetParkedAt sets the "parked_at" field.
+func (_c *AssetCreate) SetParkedAt(v time.Time) *AssetCreate {
+	_c.mutation.SetParkedAt(v)
+	return _c
+}
+
+// SetNillableParkedAt sets the "parked_at" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableParkedAt(v *time.Time) *AssetCreate {
+	if v != nil {
+		_c.SetParkedAt(*v)
+	}
+	return _c
+}
+
+// SetParkedBy sets the "parked_by" field.
+func (_c *AssetCreate) SetParkedBy(v string) *AssetCreate {
+	_c.mutation.SetParkedBy(v)
+	return _c
+}
+
+// SetNillableParkedBy sets the "parked_by" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableParkedBy(v *string) *AssetCreate {
+	if v != nil {
+		_c.SetParkedBy(*v)
+	}
+	return _c
+}
+
+// SetParkedReason sets the "parked_reason" field.
+func (_c *AssetCreate) SetParkedReason(v string) *AssetCreate {
+	_c.mutation.SetParkedReason(v)
+	return _c
+}
+
+// SetNillableParkedReason sets the "parked_reason" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableParkedReason(v *string) *AssetCreate {
+	if v != nil {
+		_c.SetParkedReason(*v)
+	}
+	return _c
+}
+
 // SetHealthProblem sets the "health_problem" field.
 func (_c *AssetCreate) SetHealthProblem(v string) *AssetCreate {
 	_c.mutation.SetHealthProblem(v)
@@ -274,6 +359,12 @@ func (_c *AssetCreate) SetNillableInventoryAt(v *time.Time) *AssetCreate {
 	if v != nil {
 		_c.SetInventoryAt(*v)
 	}
+	return _c
+}
+
+// SetContainers sets the "containers" field.
+func (_c *AssetCreate) SetContainers(v json.RawMessage) *AssetCreate {
+	_c.mutation.SetContainers(v)
 	return _c
 }
 
@@ -461,6 +552,48 @@ func (_c *AssetCreate) SetNillableAnnotateRequestedAt(v *time.Time) *AssetCreate
 	return _c
 }
 
+// SetOwnerContactID sets the "owner_contact_id" field.
+func (_c *AssetCreate) SetOwnerContactID(v uuid.UUID) *AssetCreate {
+	_c.mutation.SetOwnerContactID(v)
+	return _c
+}
+
+// SetNillableOwnerContactID sets the "owner_contact_id" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableOwnerContactID(v *uuid.UUID) *AssetCreate {
+	if v != nil {
+		_c.SetOwnerContactID(*v)
+	}
+	return _c
+}
+
+// SetLocation sets the "location" field.
+func (_c *AssetCreate) SetLocation(v string) *AssetCreate {
+	_c.mutation.SetLocation(v)
+	return _c
+}
+
+// SetNillableLocation sets the "location" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableLocation(v *string) *AssetCreate {
+	if v != nil {
+		_c.SetLocation(*v)
+	}
+	return _c
+}
+
+// SetNotes sets the "notes" field.
+func (_c *AssetCreate) SetNotes(v string) *AssetCreate {
+	_c.mutation.SetNotes(v)
+	return _c
+}
+
+// SetNillableNotes sets the "notes" field if the given value is not nil.
+func (_c *AssetCreate) SetNillableNotes(v *string) *AssetCreate {
+	if v != nil {
+		_c.SetNotes(*v)
+	}
+	return _c
+}
+
 // SetID sets the "id" field.
 func (_c *AssetCreate) SetID(v uuid.UUID) *AssetCreate {
 	_c.mutation.SetID(v)
@@ -518,6 +651,11 @@ func (_c *AssetCreate) AddCommands(v ...*Command) *AssetCreate {
 		ids[i] = v[i].ID
 	}
 	return _c.AddCommandIDs(ids...)
+}
+
+// SetOwnerContact sets the "owner_contact" edge to the Contact entity.
+func (_c *AssetCreate) SetOwnerContact(v *Contact) *AssetCreate {
+	return _c.SetOwnerContactID(v.ID)
 }
 
 // Mutation returns the AssetMutation object of the builder.
@@ -583,6 +721,11 @@ func (_c *AssetCreate) check() error {
 	if v, ok := _c.mutation.ResponseTier(); ok {
 		if err := asset.ResponseTierValidator(v); err != nil {
 			return &ValidationError{Name: "response_tier", err: fmt.Errorf(`ent: validator failed for field "Asset.response_tier": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.Location(); ok {
+		if err := asset.LocationValidator(v); err != nil {
+			return &ValidationError{Name: "location", err: fmt.Errorf(`ent: validator failed for field "Asset.location": %w`, err)}
 		}
 	}
 	return nil
@@ -684,6 +827,30 @@ func (_c *AssetCreate) createSpec() (*Asset, *sqlgraph.CreateSpec) {
 		_spec.SetField(asset.FieldSilentSince, field.TypeTime, value)
 		_node.SilentSince = &value
 	}
+	if value, ok := _c.mutation.RetiredAt(); ok {
+		_spec.SetField(asset.FieldRetiredAt, field.TypeTime, value)
+		_node.RetiredAt = &value
+	}
+	if value, ok := _c.mutation.RetiredBy(); ok {
+		_spec.SetField(asset.FieldRetiredBy, field.TypeString, value)
+		_node.RetiredBy = &value
+	}
+	if value, ok := _c.mutation.RetiredReason(); ok {
+		_spec.SetField(asset.FieldRetiredReason, field.TypeString, value)
+		_node.RetiredReason = &value
+	}
+	if value, ok := _c.mutation.ParkedAt(); ok {
+		_spec.SetField(asset.FieldParkedAt, field.TypeTime, value)
+		_node.ParkedAt = &value
+	}
+	if value, ok := _c.mutation.ParkedBy(); ok {
+		_spec.SetField(asset.FieldParkedBy, field.TypeString, value)
+		_node.ParkedBy = &value
+	}
+	if value, ok := _c.mutation.ParkedReason(); ok {
+		_spec.SetField(asset.FieldParkedReason, field.TypeString, value)
+		_node.ParkedReason = &value
+	}
 	if value, ok := _c.mutation.HealthProblem(); ok {
 		_spec.SetField(asset.FieldHealthProblem, field.TypeString, value)
 		_node.HealthProblem = &value
@@ -707,6 +874,10 @@ func (_c *AssetCreate) createSpec() (*Asset, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.InventoryAt(); ok {
 		_spec.SetField(asset.FieldInventoryAt, field.TypeTime, value)
 		_node.InventoryAt = &value
+	}
+	if value, ok := _c.mutation.Containers(); ok {
+		_spec.SetField(asset.FieldContainers, field.TypeJSON, value)
+		_node.Containers = value
 	}
 	if value, ok := _c.mutation.Software(); ok {
 		_spec.SetField(asset.FieldSoftware, field.TypeJSON, value)
@@ -772,6 +943,14 @@ func (_c *AssetCreate) createSpec() (*Asset, *sqlgraph.CreateSpec) {
 		_spec.SetField(asset.FieldAnnotateRequestedAt, field.TypeTime, value)
 		_node.AnnotateRequestedAt = &value
 	}
+	if value, ok := _c.mutation.Location(); ok {
+		_spec.SetField(asset.FieldLocation, field.TypeString, value)
+		_node.Location = &value
+	}
+	if value, ok := _c.mutation.Notes(); ok {
+		_spec.SetField(asset.FieldNotes, field.TypeString, value)
+		_node.Notes = &value
+	}
 	if nodes := _c.mutation.EventsIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
 			Rel:     sqlgraph.O2M,
@@ -818,6 +997,23 @@ func (_c *AssetCreate) createSpec() (*Asset, *sqlgraph.CreateSpec) {
 		for _, k := range nodes {
 			edge.Target.Nodes = append(edge.Target.Nodes, k)
 		}
+		_spec.Edges = append(_spec.Edges, edge)
+	}
+	if nodes := _c.mutation.OwnerContactIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: true,
+			Table:   asset.OwnerContactTable,
+			Columns: []string{asset.OwnerContactColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(contact.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_node.OwnerContactID = &nodes[0]
 		_spec.Edges = append(_spec.Edges, edge)
 	}
 	return _node, _spec

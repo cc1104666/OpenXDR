@@ -1,14 +1,16 @@
 import Footer12 from "@/components/blocks/footer-12";
 import { Hero24 } from "@/components/blocks/hero-24";
 import Navigation15 from "@/components/blocks/navigation-15";
+import { Architecture } from "@/components/story/architecture";
 import { Assistant } from "@/components/story/assistant";
 import { Closing } from "@/components/story/closing";
 import { Features } from "@/components/story/features";
 import { Funnel } from "@/components/story/funnel";
-import { Learn } from "@/components/story/learn";
+import { Intent } from "@/components/story/intent";
 import { Onboard } from "@/components/story/onboard";
 import { Respond } from "@/components/story/respond";
 import { Surface } from "@/components/story/surface";
+import { Watch } from "@/components/story/watch";
 import { useLocale } from "@/i18n";
 
 export default function App() {
@@ -25,16 +27,18 @@ export default function App() {
       <Navigation15 />
       <main>
         <Hero24 />
+        <Architecture />
         <Onboard />
         <Funnel />
-        <Assistant />
-        <Respond />
         <Surface />
-        <Learn />
+        <Intent />
+        <Respond />
+        <Assistant />
         <Features />
         <Closing />
       </main>
       <Footer12 />
+      <Watch />
     </div>
   );
 }

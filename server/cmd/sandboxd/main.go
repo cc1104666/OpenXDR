@@ -68,20 +68,23 @@ func load() (config, error) {
 // 网络用专用网桥，出口只放行模型端点由宿主防火墙负责。代理变量清空：Docker 会把宿主代理注入容器
 func (c config) args(name string) []string {
 	return []string{"run", "-i", "--rm", "--name", name, "--network", c.network,
-		"--read-only", "--tmpfs", "/tmp:size=256m", "--tmpfs", "/home/agent:size=" + c.tmpfs + ",uid=10010,gid=10010",
+		"--read-only", "--tmpfs", "/tmp:size=256m,noexec,nosuid,nodev", "--tmpfs", "/home/agent:size=" + c.tmpfs + ",uid=10010,gid=10010,noexec,nosuid,nodev",
 		"--memory", c.memory, "--memory-swap", c.memory, "--cpus", c.cpus, "--pids-limit", c.pids,
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10010:10010",
 		"-e", "HTTP_PROXY=", "-e", "HTTPS_PROXY=", "-e", "http_proxy=", "-e", "https_proxy=", "-e", "ALL_PROXY=", "-e", "all_proxy=",
 		c.image}
 }
 
-// flushWriter 容器每写一段就推给平台，JSONL 事件不能攒在缓冲里
+// flushWriter 容器每写一段就推给平台，JSONL 事件不能攒在缓冲里。
+// 响应头在 Start 成功后才写，首写前等 ready 关闭，避免拷贝协程与处理函数同时碰 ResponseWriter
 type flushWriter struct {
-	w  io.Writer
-	rc *http.ResponseController
+	w     io.Writer
+	rc    *http.ResponseController
+	ready <-chan struct{}
 }
 
 func (f flushWriter) Write(p []byte) (int, error) {
+	<-f.ready
 	n, err := f.w.Write(p)
 	if err == nil {
 		err = f.rc.Flush()
@@ -125,23 +128,42 @@ func runHandler(c config) http.Handler {
 			_, _ = io.Copy(stdin, r.Body)
 			_ = stdin.Close()
 		}()
-		cmd.Stdout = flushWriter{w, rc}
+		headerSent := make(chan struct{})
+		cmd.Stdout = flushWriter{w, rc, headerSent}
 		var stderr strings.Builder
 		cmd.Stderr = &limited{&stderr, 4096}
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		w.WriteHeader(http.StatusOK)
-		_ = rc.Flush()
 		started := time.Now()
 		if err := cmd.Start(); err != nil {
 			slog.Error("启动沙箱失败", "err", err)
+			http.Error(w, "启动沙箱失败", http.StatusInternalServerError)
 			return
 		}
-		// 平台断开或超时：docker CLI 被杀不会带走容器，必须显式删除
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		_ = rc.Flush()
+		close(headerSent)
+		// 平台断开或超时：docker CLI 被杀不会带走容器，必须显式删除；
+		// 若取消发生在容器名尚未注册的极短窗口内，重试 rm -f 并兜底杀掉 CLI，避免孤儿容器与槽位泄漏
 		done := make(chan struct{})
 		go func() {
 			select {
 			case <-ctx.Done():
-				_ = exec.Command(c.docker, "rm", "-f", name).Run()
+				for attempt := 0; attempt < 5; attempt++ {
+					rmCtx, rmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					rmErr := exec.CommandContext(rmCtx, c.docker, "rm", "-f", name).Run()
+					rmCancel()
+					if rmErr == nil {
+						break
+					}
+					select {
+					case <-done:
+						return
+					case <-time.After(300 * time.Millisecond):
+					}
+				}
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
 			case <-done:
 			}
 		}()

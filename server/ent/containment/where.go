@@ -110,11 +110,6 @@ func SourceAssetID(v uuid.UUID) predicate.Containment {
 	return predicate.Containment(sql.FieldEQ(FieldSourceAssetID, v))
 }
 
-// ApprovedAt applies equality check predicate on the "approved_at" field. It's identical to ApprovedAtEQ.
-func ApprovedAt(v time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldEQ(FieldApprovedAt, v))
-}
-
 // Reason applies equality check predicate on the "reason" field. It's identical to ReasonEQ.
 func Reason(v string) predicate.Containment {
 	return predicate.Containment(sql.FieldEQ(FieldReason, v))
@@ -143,6 +138,16 @@ func EndedAt(v time.Time) predicate.Containment {
 // LiftedBy applies equality check predicate on the "lifted_by" field. It's identical to LiftedByEQ.
 func LiftedBy(v string) predicate.Containment {
 	return predicate.Containment(sql.FieldEQ(FieldLiftedBy, v))
+}
+
+// DecidedBy applies equality check predicate on the "decided_by" field. It's identical to DecidedByEQ.
+func DecidedBy(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldEQ(FieldDecidedBy, v))
+}
+
+// ApprovedAt applies equality check predicate on the "approved_at" field. It's identical to ApprovedAtEQ.
+func ApprovedAt(v time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldEQ(FieldApprovedAt, v))
 }
 
 // Reviews applies equality check predicate on the "reviews" field. It's identical to ReviewsEQ.
@@ -770,56 +775,6 @@ func StateNotIn(vs ...State) predicate.Containment {
 	return predicate.Containment(sql.FieldNotIn(FieldState, vs...))
 }
 
-// ApprovedAtEQ applies the EQ predicate on the "approved_at" field.
-func ApprovedAtEQ(v time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldEQ(FieldApprovedAt, v))
-}
-
-// ApprovedAtNEQ applies the NEQ predicate on the "approved_at" field.
-func ApprovedAtNEQ(v time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldNEQ(FieldApprovedAt, v))
-}
-
-// ApprovedAtIn applies the In predicate on the "approved_at" field.
-func ApprovedAtIn(vs ...time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldIn(FieldApprovedAt, vs...))
-}
-
-// ApprovedAtNotIn applies the NotIn predicate on the "approved_at" field.
-func ApprovedAtNotIn(vs ...time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldNotIn(FieldApprovedAt, vs...))
-}
-
-// ApprovedAtGT applies the GT predicate on the "approved_at" field.
-func ApprovedAtGT(v time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldGT(FieldApprovedAt, v))
-}
-
-// ApprovedAtGTE applies the GTE predicate on the "approved_at" field.
-func ApprovedAtGTE(v time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldGTE(FieldApprovedAt, v))
-}
-
-// ApprovedAtLT applies the LT predicate on the "approved_at" field.
-func ApprovedAtLT(v time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldLT(FieldApprovedAt, v))
-}
-
-// ApprovedAtLTE applies the LTE predicate on the "approved_at" field.
-func ApprovedAtLTE(v time.Time) predicate.Containment {
-	return predicate.Containment(sql.FieldLTE(FieldApprovedAt, v))
-}
-
-// ApprovedAtIsNil applies the IsNil predicate on the "approved_at" field.
-func ApprovedAtIsNil() predicate.Containment {
-	return predicate.Containment(sql.FieldIsNull(FieldApprovedAt))
-}
-
-// ApprovedAtNotNil applies the NotNil predicate on the "approved_at" field.
-func ApprovedAtNotNil() predicate.Containment {
-	return predicate.Containment(sql.FieldNotNull(FieldApprovedAt))
-}
-
 // ReasonEQ applies the EQ predicate on the "reason" field.
 func ReasonEQ(v string) predicate.Containment {
 	return predicate.Containment(sql.FieldEQ(FieldReason, v))
@@ -1158,6 +1113,131 @@ func LiftedByEqualFold(v string) predicate.Containment {
 // LiftedByContainsFold applies the ContainsFold predicate on the "lifted_by" field.
 func LiftedByContainsFold(v string) predicate.Containment {
 	return predicate.Containment(sql.FieldContainsFold(FieldLiftedBy, v))
+}
+
+// DecidedByEQ applies the EQ predicate on the "decided_by" field.
+func DecidedByEQ(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldEQ(FieldDecidedBy, v))
+}
+
+// DecidedByNEQ applies the NEQ predicate on the "decided_by" field.
+func DecidedByNEQ(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldNEQ(FieldDecidedBy, v))
+}
+
+// DecidedByIn applies the In predicate on the "decided_by" field.
+func DecidedByIn(vs ...string) predicate.Containment {
+	return predicate.Containment(sql.FieldIn(FieldDecidedBy, vs...))
+}
+
+// DecidedByNotIn applies the NotIn predicate on the "decided_by" field.
+func DecidedByNotIn(vs ...string) predicate.Containment {
+	return predicate.Containment(sql.FieldNotIn(FieldDecidedBy, vs...))
+}
+
+// DecidedByGT applies the GT predicate on the "decided_by" field.
+func DecidedByGT(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldGT(FieldDecidedBy, v))
+}
+
+// DecidedByGTE applies the GTE predicate on the "decided_by" field.
+func DecidedByGTE(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldGTE(FieldDecidedBy, v))
+}
+
+// DecidedByLT applies the LT predicate on the "decided_by" field.
+func DecidedByLT(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldLT(FieldDecidedBy, v))
+}
+
+// DecidedByLTE applies the LTE predicate on the "decided_by" field.
+func DecidedByLTE(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldLTE(FieldDecidedBy, v))
+}
+
+// DecidedByContains applies the Contains predicate on the "decided_by" field.
+func DecidedByContains(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldContains(FieldDecidedBy, v))
+}
+
+// DecidedByHasPrefix applies the HasPrefix predicate on the "decided_by" field.
+func DecidedByHasPrefix(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldHasPrefix(FieldDecidedBy, v))
+}
+
+// DecidedByHasSuffix applies the HasSuffix predicate on the "decided_by" field.
+func DecidedByHasSuffix(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldHasSuffix(FieldDecidedBy, v))
+}
+
+// DecidedByIsNil applies the IsNil predicate on the "decided_by" field.
+func DecidedByIsNil() predicate.Containment {
+	return predicate.Containment(sql.FieldIsNull(FieldDecidedBy))
+}
+
+// DecidedByNotNil applies the NotNil predicate on the "decided_by" field.
+func DecidedByNotNil() predicate.Containment {
+	return predicate.Containment(sql.FieldNotNull(FieldDecidedBy))
+}
+
+// DecidedByEqualFold applies the EqualFold predicate on the "decided_by" field.
+func DecidedByEqualFold(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldEqualFold(FieldDecidedBy, v))
+}
+
+// DecidedByContainsFold applies the ContainsFold predicate on the "decided_by" field.
+func DecidedByContainsFold(v string) predicate.Containment {
+	return predicate.Containment(sql.FieldContainsFold(FieldDecidedBy, v))
+}
+
+// ApprovedAtEQ applies the EQ predicate on the "approved_at" field.
+func ApprovedAtEQ(v time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldEQ(FieldApprovedAt, v))
+}
+
+// ApprovedAtNEQ applies the NEQ predicate on the "approved_at" field.
+func ApprovedAtNEQ(v time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldNEQ(FieldApprovedAt, v))
+}
+
+// ApprovedAtIn applies the In predicate on the "approved_at" field.
+func ApprovedAtIn(vs ...time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldIn(FieldApprovedAt, vs...))
+}
+
+// ApprovedAtNotIn applies the NotIn predicate on the "approved_at" field.
+func ApprovedAtNotIn(vs ...time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldNotIn(FieldApprovedAt, vs...))
+}
+
+// ApprovedAtGT applies the GT predicate on the "approved_at" field.
+func ApprovedAtGT(v time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldGT(FieldApprovedAt, v))
+}
+
+// ApprovedAtGTE applies the GTE predicate on the "approved_at" field.
+func ApprovedAtGTE(v time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldGTE(FieldApprovedAt, v))
+}
+
+// ApprovedAtLT applies the LT predicate on the "approved_at" field.
+func ApprovedAtLT(v time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldLT(FieldApprovedAt, v))
+}
+
+// ApprovedAtLTE applies the LTE predicate on the "approved_at" field.
+func ApprovedAtLTE(v time.Time) predicate.Containment {
+	return predicate.Containment(sql.FieldLTE(FieldApprovedAt, v))
+}
+
+// ApprovedAtIsNil applies the IsNil predicate on the "approved_at" field.
+func ApprovedAtIsNil() predicate.Containment {
+	return predicate.Containment(sql.FieldIsNull(FieldApprovedAt))
+}
+
+// ApprovedAtNotNil applies the NotNil predicate on the "approved_at" field.
+func ApprovedAtNotNil() predicate.Containment {
+	return predicate.Containment(sql.FieldNotNull(FieldApprovedAt))
 }
 
 // ReviewsEQ applies the EQ predicate on the "reviews" field.

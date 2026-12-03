@@ -25,6 +25,9 @@ mod process_identity;
 mod receipts;
 mod respond;
 mod spool;
+mod status;
+mod status_proto;
+mod stop;
 mod tls;
 mod upgrade;
 
@@ -34,6 +37,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["version"] => println!("{}", env!("CARGO_PKG_VERSION")),
+        ["status"] => std::process::exit(status::print(false)),
+        ["status", "--brief"] => std::process::exit(status::print(true)),
         ["enroll-request", dir] => match enroll::request(dir.as_ref()) {
             Ok(json) => println!("{json}"),
             Err(e) => exit(&format!("生成接入请求失败：{e}")),
@@ -64,23 +69,29 @@ fn exit(msg: &str) -> ! {
 
 #[tokio::main]
 async fn agent() {
+    #[cfg(all(target_os = "linux", feature = "execblock"))]
+    respond::execblock_linux::restore();
     let server = std::env::var("OPENXDR_SERVER").unwrap_or_else(|_| "http://127.0.0.1:8081".into());
 
     let queue = delivery::open(&server, health::Health::new())
         .unwrap_or_else(|err| exit(&format!("无法打开事件缓存：{err}")));
+    status::provision();
+    respond::netblock::restore();
+    respond::restore_isolation();
+    tokio::spawn(status::serve(queue.health.clone()));
     let cached = delivery::access(&queue, |spool| spool.session())
         .await
         .unwrap_or_else(|err| exit(&format!("无法恢复注册身份：{err}")));
     let mut identity = cached.as_ref().map(|session| session.agent_id.clone());
     let mut collector_task = cached.map(|session| start_collection(&queue, session));
-    let stopping = stop_signal();
+    let stopping = stop::signal();
     tokio::pin!(stopping);
     loop {
         refresh_collection(&queue, &mut collector_task).await;
         let registration = tokio::select! {
             result = register(&server) => result,
-            _ = &mut stopping => {
-                finish(&queue, collector_task.take(), None, 0).await;
+            received = &mut stopping => {
+                finish(&queue, collector_task.take(), None, Some(received), 0).await;
             }
         };
         match registration {
@@ -104,6 +115,20 @@ async fn agent() {
                     ));
                 }
                 if identity.is_none() {
+                    // session 缺失/损坏但 spool 残留旧身份批次时，先隔离旧缓存，避免陷入永久 5 秒重连死循环
+                    let current_id = session.agent_id.clone();
+                    let stale = delivery::access(&queue, move |spool| {
+                        Ok(spool
+                            .front()?
+                            .is_some_and(|b| b.events.iter().any(|e| e.agent_id != current_id)))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if stale {
+                        let retired =
+                            delivery::access(&queue, |spool| spool.retire_identity()).await;
+                        eprintln!("检测到残留旧身份缓存，已移入隔离区：{retired:?}");
+                    }
                     let snapshot = session.clone();
                     delivery::access(&queue, move |spool| spool.save_session(&snapshot))
                         .await
@@ -115,26 +140,28 @@ async fn agent() {
                     let result = tokio::select! {
                         result = tokio::time::timeout(Duration::from_secs(120), upgrade::apply(
                             &mut client, &session.upgrade_platform, &session.upgrade_sha256, &session.upgrade_signature,
-                        )) => Some(result),
-                        _ = &mut stopping => None,
+                        )) => Ok(result),
+                        received = &mut stopping => Err(received),
                     };
                     match result {
-                        Some(Ok(Ok(()))) => {
+                        Ok(Ok(Ok(()))) => {
                             finish(
                                 &queue,
                                 collector_task.take(),
                                 Some((client, session.agent_id.clone())),
+                                None,
                                 upgrade::EXIT_UPGRADED,
                             )
                             .await
                         }
-                        Some(Ok(Err(err))) => eprintln!("自动升级失败，继续运行当前版本：{err}"),
-                        Some(Err(err)) => eprintln!("自动升级下载超时，继续运行当前版本：{err}"),
-                        None => {
+                        Ok(Ok(Err(err))) => eprintln!("自动升级失败，继续运行当前版本：{err}"),
+                        Ok(Err(err)) => eprintln!("自动升级下载超时，继续运行当前版本：{err}"),
+                        Err(received) => {
                             finish(
                                 &queue,
                                 collector_task.take(),
                                 Some((client, session.agent_id.clone())),
+                                Some(received),
                                 0,
                             )
                             .await
@@ -154,6 +181,12 @@ async fn agent() {
                     session.agent_id.clone(),
                     queue.health.clone(),
                 ));
+                #[cfg(target_os = "linux")]
+                let key_reporting = tokio::spawn(collector::sshkeys::report(
+                    client.clone(),
+                    session.agent_id.clone(),
+                    collector::sshkeys::shared_state().clone(),
+                ));
                 let collection = collector_task.as_mut().expect("已注册采集任务");
                 if collection.config != session.config_json || collection.next.is_some() {
                     collection.next = Some(session.clone());
@@ -166,24 +199,27 @@ async fn agent() {
                     tokio::pin!(transfer);
                     loop {
                         tokio::select! {
-                            _ = &mut stopping => break true,
+                            received = &mut stopping => break Some(received),
                             result = &mut transfer => {
                                 if let Err(err) = result { eprintln!("事件补传中断，缓存保留：{err}"); }
-                                break false;
+                                break None;
                             }
                             // 会话要换（见 command_loop）：未确认的批次留在缓存里，重新注册后补传
-                            _ = &mut commands => break false,
+                            _ = &mut commands => break None,
                             _ = tokio::time::sleep(Duration::from_millis(250)) => refresh_collection(&queue, &mut collector_task).await,
                         }
                     }
                 };
                 commands.abort();
                 reporting.abort();
-                if stop_requested {
+                #[cfg(target_os = "linux")]
+                key_reporting.abort();
+                if let Some(received) = stop_requested {
                     finish(
                         &queue,
                         collector_task.take(),
                         Some((client, session.agent_id.clone())),
+                        Some(received),
                         0,
                     )
                     .await;
@@ -193,50 +229,58 @@ async fn agent() {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(5)) => {},
-            _ = &mut stopping => finish(&queue, collector_task.take(), None, 0).await,
+            received = &mut stopping => finish(&queue, collector_task.take(), None, Some(received), 0).await,
         }
     }
 }
 
-async fn stop_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate())
-            .unwrap_or_else(|err| exit(&format!("无法监听停止信号：{err}")));
-        let mut interrupt = signal(SignalKind::interrupt())
-            .unwrap_or_else(|err| exit(&format!("无法监听中断信号：{err}")));
-        tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
-    }
-    #[cfg(windows)]
-    {
-        let mut interrupt = tokio::signal::windows::ctrl_c()
-            .unwrap_or_else(|err| exit(&format!("无法监听中断信号：{err}")));
-        let mut terminate = tokio::signal::windows::ctrl_break()
-            .unwrap_or_else(|err| exit(&format!("无法监听停止信号：{err}")));
-        tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
-    }
-}
-
+/// 停止顺序（总计约 10 秒内，远低于 systemd 默认 TimeoutStopSec=90s）：
+/// ① 有连接且是收到停止信号时，先同步上报一次带停止原因的健康状态（≤1.5s）；
+/// ② 关采集入口、把已接收事件落盘（≤5s）；
+/// ③ 有连接时尽力把缓存送空（≤3s，送不完的已落盘，下次启动补传）；④ 退出。
+/// 触发停止的那条 `systemctl stop` 执行事件就在 ② 落的盘里，③ 是它送出去的唯一机会
 async fn finish(
     queue: &delivery::Queue,
     collection: Option<Collection>,
     connection: Option<(AgentServiceClient<tonic::transport::Channel>, String)>,
+    received: Option<stop::Received>,
     code: i32,
 ) -> ! {
-    let transfer = async {
-        if let Some((mut client, identity)) = connection
-            && let Err(err) = delivery::upload(queue, &mut client, &identity).await
+    let mut connection = connection;
+    if let Some(received) = received {
+        let stopping = stop::describe(received).await;
+        eprintln!(
+            "收到 {}，发信号方 pid={} comm={:?}，系统状态 {:?}，关机={}",
+            stopping.signal,
+            stopping.sender_pid,
+            stopping.sender_comm,
+            stopping.system_state,
+            stopping.shutdown
+        );
+        queue.health.stopping(stopping);
+        if let Some((client, identity)) = connection.as_mut()
+            && let Err(err) =
+                health::send(client, identity, &queue.health, Duration::from_millis(1500)).await
         {
-            eprintln!("停止期间补传中断，已落盘批次保留：{err}");
+            eprintln!("停止告知未送达：{}", err.code());
         }
-        std::future::pending::<()>().await;
-    };
-    let result = tokio::select! {
-        result = drain_collection(collection, Duration::from_secs(30)) => result,
-        _ = transfer => unreachable!(),
-    };
-    match result {
+    }
+    // 落盘本应毫秒级；上限留 5 秒是给满队列（16K 事件 ≈ 128 批，每批两次 fsync）在慢盘上兜底——
+    // 超时就丢内存里的事件，而多等几秒只在这种极端情况下才付
+    let drained = drain_collection(collection, Duration::from_secs(5)).await;
+    if let Some((mut client, identity)) = connection {
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            delivery::flush(queue, &mut client, &identity),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("停止期间补传中断，已落盘批次保留：{err}"),
+            Err(_) => eprintln!("停止期间补传未完成，已落盘批次留待下次补传"),
+        }
+    }
+    match drained {
         Ok(()) => {
             eprintln!("采集入口已关闭，已接收事件落盘完成；未确认批次留待下次补传。退出码 {code}");
             std::process::exit(code);
@@ -343,6 +387,16 @@ fn register_request() -> pb::RegisterRequest {
     }
 }
 
+/// 同时并发执行的 Exec 指令上限，防命令风暴耗尽进程与文件描述符
+const MAX_CONCURRENT_EXEC: usize = 8;
+
+/// 当前系统时间的 Unix 秒数；时钟回退到 Unix 纪元之前时直接报错，绝不回退成 0 放行过期指令
+fn unix_secs(now: std::time::SystemTime) -> Result<i64, String> {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .map_err(|_| "本机系统时钟早于 Unix 纪元，拒绝验签".to_string())
+}
+
 /// 常驻指令通道：先发一条带 agent_id 的空结果认领连接，
 /// 之后逐条执行 server 推来的指令并回执。
 /// 指令通道断开时自己重连，不牵动事件补传。断开多半是 server 重启：重连前重报一次注册，
@@ -355,6 +409,7 @@ async fn command_loop(
     queue: delivery::Queue,
     signer: Option<Vec<u8>>,
 ) {
+    let exec_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EXEC));
     let receiving = async {
         loop {
             command_stream(
@@ -362,6 +417,7 @@ async fn command_loop(
                 agent_id.clone(),
                 queue.clone(),
                 signer.as_deref(),
+                exec_slots.clone(),
             )
             .await;
             eprintln!("指令通道断开，5 秒后重连");
@@ -421,6 +477,7 @@ async fn command_stream(
     agent_id: String,
     queue: delivery::Queue,
     signer: Option<&[u8]>,
+    exec_slots: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     // 认领消息：只带 agent_id，command_id 为空
@@ -444,35 +501,60 @@ async fn command_stream(
     };
 
     while let Ok(Some(sealed)) = inbound.message().await {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let cmd = match respond::signed::open(&sealed, signer, &agent_id, now) {
-            Ok(cmd) => cmd,
+        let verified = unix_secs(std::time::SystemTime::now())
+            .and_then(|now| respond::signed::open(&sealed, signer, &agent_id, now));
+        let opened = match verified {
+            Ok(v) => v,
             Err(detail) => {
-                // 不占执行回执：伪造的指令不配消耗真实指令的 ID
-                eprintln!("拒绝指令 {}: {detail}", sealed.id);
-                let _ = tx
-                    .send(pb::CommandResult {
-                        agent_id: agent_id.clone(),
-                        command_id: sealed.id,
-                        status: pb::command_result::Status::Failed as i32,
-                        detail,
-                        ..Default::default()
-                    })
-                    .await;
+                // 只记日志不回执：外层 id 未经签名认证，伪造信封带上真实指令的 id 抢先回 Failed，
+                // 就能让 server 把真指令记成终态。被拒的真指令没有回执，由 server 的 janitor 按超时未回执收尾
+                eprintln!(
+                    "拒绝未通过验签的指令（外层 id {:?}，未认证）: {detail}",
+                    sealed.id
+                );
                 continue;
             }
         };
-        // exec 可能跑很久，并发执行；结束进程与隔离保持顺序，先隔离后解除不能颠倒
+        let respond::signed::Opened {
+            command: cmd,
+            expires_unix,
+        } = opened;
+        // exec 可能跑很久，并发执行（受并发上限保护）；结束进程与隔离保持顺序，先隔离后解除不能颠倒
         if cmd.kind() == pb::CommandKind::Exec {
-            tokio::spawn(run_command(
-                agent_id.clone(),
-                cmd,
-                queue.clone(),
-                tx.clone(),
-            ));
-        } else if !run_command(agent_id.clone(), cmd, queue.clone(), tx.clone()).await {
+            match exec_slots.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let agent_id = agent_id.clone();
+                    let queue = queue.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        run_command(agent_id, cmd, expires_unix, queue, tx).await;
+                    });
+                }
+                Err(_) => {
+                    let detail =
+                        format!("并发命令执行数已达上限（{MAX_CONCURRENT_EXEC}），拒绝执行");
+                    eprintln!("拒绝指令 {}: {detail}", cmd.id);
+                    let _ = tx
+                        .send(pb::CommandResult {
+                            agent_id: agent_id.clone(),
+                            command_id: cmd.id,
+                            status: pb::command_result::Status::Failed as i32,
+                            detail,
+                            ..Default::default()
+                        })
+                        .await;
+                }
+            }
+        } else if !run_command(
+            agent_id.clone(),
+            cmd,
+            expires_unix,
+            queue.clone(),
+            tx.clone(),
+        )
+        .await
+        {
             return;
         }
     }
@@ -483,12 +565,17 @@ async fn command_stream(
 async fn run_command(
     agent_id: String,
     cmd: pb::Command,
+    expires_unix: i64,
     queue: delivery::Queue,
     stream: tokio::sync::mpsc::Sender<pb::CommandResult>,
 ) -> bool {
     let id = agent_id.clone();
     let command = cmd.id.clone();
-    match delivery::access(&queue, move |s| s.receipts.reserve(&id, &command)).await {
+    match delivery::access(&queue, move |s| {
+        s.receipts.reserve(&id, &command, expires_unix)
+    })
+    .await
+    {
         Ok(true) => (),
         Ok(false) => {
             eprintln!("指令已有执行记录，不重复执行: {}", cmd.id);
@@ -563,6 +650,12 @@ mod command_tests {
             _: Request<pb::HealthRequest>,
         ) -> Result<Response<pb::HealthAck>, Status> {
             Err(Status::unimplemented("测试不使用状态通道"))
+        }
+        async fn report_ssh_keys(
+            &self,
+            _: Request<pb::ReportSshKeysRequest>,
+        ) -> Result<Response<pb::ReportSshKeysResponse>, Status> {
+            Err(Status::unimplemented("测试不使用钥匙盘点通道"))
         }
         async fn register(
             &self,
@@ -646,11 +739,13 @@ mod command_tests {
             health::Health::new(),
         );
         // 未指定动作会产生明确失败回执，不触碰系统；重复投递也不能覆盖首次结果。
+        let exp = unix_secs(std::time::SystemTime::now()).unwrap() + 3600;
         let (stream, mut streamed) = tokio::sync::mpsc::channel(4);
         assert!(
             run_command(
                 agent.clone(),
                 command.clone(),
+                exp,
                 queue.clone(),
                 stream.clone()
             )
@@ -660,6 +755,7 @@ mod command_tests {
             run_command(
                 agent.clone(),
                 command.clone(),
+                exp,
                 queue.clone(),
                 stream.clone()
             )
@@ -698,12 +794,25 @@ mod command_tests {
             assert!(received.iter().all(|r| r == &received[0]));
         }
 
+        // 回执已 ACK 删除但在 expires_unix 内重放同一指令，必须拒绝不重执行
+        assert!(
+            run_command(
+                agent.clone(),
+                command.clone(),
+                exp,
+                queue.clone(),
+                stream.clone()
+            )
+            .await
+        );
+        assert!(streamed.try_recv().is_err(), "ACK 后重放不得再次执行");
+
         // 旧 server 没有独立回执接口：结果已走指令流，本地记录确认掉，不无限重传
         let old = pb::Command {
             id: uuid::Uuid::new_v4().to_string(),
             ..Default::default()
         };
-        assert!(run_command(agent.clone(), old, queue.clone(), stream).await);
+        assert!(run_command(agent.clone(), old, exp, queue.clone(), stream).await);
         mode.store(0, std::sync::atomic::Ordering::SeqCst);
         receipts::upload_once(&mut client, &queue, &agent)
             .await
@@ -812,6 +921,31 @@ mod command_tests {
         std::fs::remove_dir_all(dir).unwrap();
         assert!(ended.is_ok(), "有待升级时指令通道断开应结束会话");
     }
+
+    #[test]
+    fn clock_before_unix_epoch_is_rejected_not_zero() {
+        let before = std::time::UNIX_EPOCH - Duration::from_secs(1);
+        assert!(unix_secs(before).is_err());
+        assert!(unix_secs(std::time::SystemTime::now()).unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn exec_concurrency_is_capped_by_semaphore() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EXEC));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_EXEC {
+            held.push(sem.clone().try_acquire_owned().expect("上限内应获准"));
+        }
+        assert!(
+            sem.clone().try_acquire_owned().is_err(),
+            "超过 {MAX_CONCURRENT_EXEC} 个并发 Exec 应拒绝"
+        );
+        held.pop();
+        assert!(
+            sem.try_acquire_owned().is_ok(),
+            "释放一个槽位后应恢复可获取"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -823,7 +957,7 @@ mod shutdown_tests {
     #[ignore = "由 sigterm_reaches_shutdown_listener 启动的隔离子进程"]
     async fn signal_listener_child() {
         let ready = std::env::var_os("OPENXDR_TEST_SIGNAL_READY").expect("仅由父测试调用");
-        let stopping = stop_signal();
+        let stopping = stop::signal();
         tokio::pin!(stopping);
         assert!(
             tokio::time::timeout(Duration::from_millis(10), &mut stopping)
@@ -831,9 +965,15 @@ mod shutdown_tests {
                 .is_err()
         );
         std::fs::write(ready, "ready").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), &mut stopping)
+        let received = tokio::time::timeout(Duration::from_secs(5), &mut stopping)
             .await
             .unwrap();
+        assert_eq!(received.signal, "SIGTERM");
+        assert_eq!(
+            received.sender_pid,
+            std::os::unix::process::parent_id(),
+            "发信号方是父测试进程"
+        );
     }
 
     #[cfg(unix)]

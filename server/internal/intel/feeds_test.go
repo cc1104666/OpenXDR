@@ -3,6 +3,7 @@ package intel
 import (
 	"io"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -98,5 +99,54 @@ func TestFeedEntriesDedupe(t *testing.T) {
 	out := collected.entries
 	if len(out) != 2 || out[0].Note != "a" {
 		t.Errorf("同值只留第一条，实际 %v", out)
+	}
+}
+
+// 认证导出是半年全量：只留最新一条往前 14 天内的，旧条目不占上限。
+func TestParseThreatFoxRecentWindow(t *testing.T) {
+	csv := strings.Join([]string{
+		`"2026-11-01 00:00:00", "1", "new.example.test", "domain", "x", "x", "x", "New", "", "50"`,
+		`"2026-10-18 00:00:00", "2", "edge.example.test", "domain", "x", "x", "x", "Edge", "", "50"`,
+		`"2026-10-17 23:59:59", "3", "old.example.test", "domain", "x", "x", "x", "Old", "", "50"`,
+	}, "\n")
+	entries, err := parseThreatFox(strings.NewReader(csv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Value)
+	}
+	if strings.Join(got, ",") != "new.example.test,edge.example.test" {
+		t.Errorf("应只保留 14 天窗口内的条目，实际 %v", got)
+	}
+	if _, err := parseThreatFox(strings.NewReader(`"昨天", "1", "a.example.test", "domain", "x", "x", "x", "A"`)); err == nil {
+		t.Error("时间格式错误必须拒绝")
+	}
+}
+
+// 从没保存过开关时只开非可选源：可选源要管理员在控制台手动打开。
+func TestDefaultSettingsSkipOptional(t *testing.T) {
+	enabled := defaultSettings().Enabled
+	for _, feed := range Catalog {
+		on := false
+		for _, id := range enabled {
+			on = on || id == feed.ID
+		}
+		if on == feed.Optional {
+			t.Errorf("源 %s：Optional=%v 时默认开启应为 %v", feed.ID, feed.Optional, !feed.Optional)
+		}
+	}
+	var netapi *Feed
+	for i := range Catalog {
+		if Catalog[i].ID == "netapi" {
+			netapi = &Catalog[i]
+		}
+	}
+	if netapi == nil || !netapi.Optional || netapi.Attribution == "" {
+		t.Fatalf("NetAPI 源必须是可选源并带署名说明页：%+v", netapi)
+	}
+	if err := defaultSettings().validate(); err != nil {
+		t.Fatal(err)
 	}
 }

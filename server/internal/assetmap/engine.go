@@ -1,6 +1,7 @@
 package assetmap
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -200,6 +201,8 @@ func (e *Engine) batch(ctx context.Context) (int, error) {
 		listening []Listener
 		cloud     *Cloud
 		os        string
+		// 本机容器清单；旧 agent 不报这个键时为 nil，库里原有的保留
+		containers json.RawMessage
 	}
 	inventories := map[uuid.UUID]snapshot{}
 	type softwareSnap struct {
@@ -220,7 +223,7 @@ func (e *Engine) batch(ctx context.Context) (int, error) {
 			if ev.AssetID != nil {
 				l, c, os := inventory(ev.Raw)
 				if previous, ok := inventories[*ev.AssetID]; !ok || ev.Ts.After(previous.ts) {
-					inventories[*ev.AssetID] = snapshot{ev.Ts, l, c, os}
+					inventories[*ev.AssetID] = snapshot{ev.Ts, l, c, os, hostedContainers(ev.Raw)}
 				}
 			}
 			continue
@@ -243,7 +246,7 @@ func (e *Engine) batch(ctx context.Context) (int, error) {
 		}
 	}
 
-	last := events[len(events)-1]
+	maxTs, maxID, advance := batchWatermark(events, e.cursor, e.cursorID)
 	ids := make([]string, len(events))
 	for i, ev := range events {
 		ids[i] = ev.ID.String()
@@ -270,20 +273,27 @@ WHERE id=$1 AND (software_at IS NULL OR software_at < $3)`, id, string(sw), s.ts
 		}
 		// 只接受比已物化的更新的快照，乱序到达的旧快照不回滚状态。
 		// os_display 只在事件带系统显示名时覆盖：旧 agent 没有该字段，保留导入时声明的值
+		var containers any
+		if s.containers != nil {
+			containers = string(s.containers)
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE assets SET listening=$2::jsonb, cloud=$3::jsonb, inventory_at=$4,
-os_display=COALESCE(NULLIF($5::text, ''), os_display)
-WHERE id=$1 AND (inventory_at IS NULL OR inventory_at < $4)`, id, string(listening), cloud, s.ts, s.os); err != nil {
+os_display=COALESCE(NULLIF($5::text, ''), os_display), containers=COALESCE($6::jsonb, containers)
+WHERE id=$1 AND (inventory_at IS NULL OR inventory_at < $4)`, id, string(listening), cloud, s.ts, s.os, containers); err != nil {
 			return 0, err
 		}
 	}
-	// 游标与本批全部物化同一事务提交：整批成功才推进（见 Engine 的游标语义注释）
-	value, _ := json.Marshal(struct {
-		Ts time.Time `json:"ts"`
-		ID uuid.UUID `json:"id"`
-	}{last.Ts, last.ID})
-	if _, err := tx.ExecContext(ctx, `INSERT INTO settings (id, value, updated_at) VALUES ($1, $2::jsonb, now())
+	// 游标与本批全部物化同一事务提交：整批成功且水位严格前进才推进（见 Engine 的游标语义注释），
+	// 队列模式下迟到或乱序的历史事件不会把游标往回拉。
+	if advance {
+		value, _ := json.Marshal(struct {
+			Ts time.Time `json:"ts"`
+			ID uuid.UUID `json:"id"`
+		}{maxTs, maxID})
+		if _, err := tx.ExecContext(ctx, `INSERT INTO settings (id, value, updated_at) VALUES ($1, $2::jsonb, now())
 ON CONFLICT (id) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, cursorKey, string(value)); err != nil {
-		return 0, err
+			return 0, err
+		}
 	}
 	if err := graphqueue.Ack(ctx, tx, ids); err != nil {
 		return 0, err
@@ -291,8 +301,35 @@ ON CONFLICT (id) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, cursorKe
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	e.cursor, e.cursorID = last.Ts, last.ID
+	if advance {
+		e.cursor, e.cursorID = maxTs, maxID
+	}
 	return len(events), nil
+}
+
+// cursorAfter 判断 (ts, id) 是否严格大于 (curTs, curID)。
+func cursorAfter(ts time.Time, id uuid.UUID, curTs time.Time, curID uuid.UUID) bool {
+	if ts.After(curTs) {
+		return true
+	}
+	return ts.Equal(curTs) && bytes.Compare(id[:], curID[:]) > 0
+}
+
+// batchWatermark 取本批事件中最大的 (ts, id)，仅当严格大于当前游标时返回 advance=true。
+func batchWatermark(events []*ent.Event, curTs time.Time, curID uuid.UUID) (time.Time, uuid.UUID, bool) {
+	if len(events) == 0 {
+		return curTs, curID, false
+	}
+	maxTs, maxID := events[0].Ts, events[0].ID
+	for _, ev := range events[1:] {
+		if cursorAfter(ev.Ts, ev.ID, maxTs, maxID) {
+			maxTs, maxID = ev.Ts, ev.ID
+		}
+	}
+	if !cursorAfter(maxTs, maxID, curTs, curID) {
+		return curTs, curID, false
+	}
+	return maxTs, maxID, true
 }
 
 // assetIPs 资产登记的地址，判断连接是否发自宿主机本身

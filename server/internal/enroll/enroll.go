@@ -53,6 +53,7 @@ var (
 	ErrOnline   = errors.New("该主机名已有在线 agent，不能重复接入；重装请先停掉旧 agent，等它失联后再装")
 	ErrSensor   = errors.New("该主机名已有在线流量探针，不能重复接入；重装请先停掉旧探针，等它失联后再装")
 	ErrMoved    = errors.New("该主机已在其他组，令牌不能改变主机所属组，请在控制台调整")
+	ErrNoGroup  = errors.New("该主机已登记但没有归组，请平台管理员先在控制台把它归入令牌所属的组，再重新接入")
 	ErrKind     = errors.New("令牌用途不符：agent 令牌只能接入 agent，流量探针令牌只能接入流量探针")
 )
 
@@ -107,7 +108,7 @@ func (s *Service) Disabled() string {
 	case s.broken != "":
 		return s.broken
 	case s.GRPCURL == "":
-		return "未配置 ENROLL_GRPC_URL（agent 连接 server 的 gRPC 地址，如 https://10.1.1.199:8081）"
+		return "未配置 ENROLL_GRPC_URL（agent 连接 server 的 gRPC 地址，如 https://10.0.0.199:8081）"
 	}
 	return ""
 }
@@ -156,13 +157,8 @@ func (s *Service) Enroll(ctx context.Context, token string, req Request) (*ent.A
 	if reason := s.Disabled(); reason != "" {
 		return nil, Grant{}, errors.New(reason)
 	}
-	tx, err := s.DB.Tx(ctx)
-	if err != nil {
-		return nil, Grant{}, err
-	}
-	defer tx.Rollback()
 	// 先验令牌：没有有效令牌的请求碰不到后面任何逻辑，也拿不到更具体的报错
-	t, err := tx.EnrollToken.Query().Where(enrolltoken.TokenHashEQ(hash(token))).Only(ctx)
+	t, err := s.DB.EnrollToken.Query().Where(enrolltoken.TokenHashEQ(hash(token))).Only(ctx)
 	if err != nil || t.Revoked || time.Now().After(t.ExpiresAt) {
 		return nil, Grant{}, ErrToken
 	}
@@ -182,27 +178,33 @@ func (s *Service) Enroll(ctx context.Context, token string, req Request) (*ent.A
 			return nil, Grant{}, err
 		}
 	}
-	a, err := tx.Asset.Query().Where(asset.HostnameEQ(req.Hostname)).First(ctx)
-	switch {
-	case ent.IsNotFound(err):
-		a, err = tx.Asset.Create().SetHostname(req.Hostname).SetOs(req.OS).SetGroupID(t.GroupID).Save(ctx)
-	case err != nil:
-	case a.GroupID != nil && *a.GroupID != t.GroupID:
-		return nil, Grant{}, ErrMoved
-	case kind == KindAgent && a.AgentID != nil && time.Since(a.LastSeen) < s.OnlineWindow && a.SilentSince == nil:
-		return nil, Grant{}, ErrOnline
-	case kind == KindSensor && a.SensorSeen != nil && time.Since(*a.SensorSeen) < s.OnlineWindow:
-		return nil, Grant{}, ErrSensor
-	default:
-		a, err = a.Update().SetGroupID(t.GroupID).Save(ctx)
-	}
-	if err != nil {
+	var a *ent.Asset
+	if err := Serializable(ctx, s.DB, func(tx *ent.Tx) error {
+		var err error
+		a, err = tx.Asset.Query().Where(asset.HostnameEQ(req.Hostname)).First(ctx)
+		switch {
+		case ent.IsNotFound(err):
+			a, err = tx.Asset.Create().SetHostname(req.Hostname).SetOs(req.OS).SetGroupID(t.GroupID).Save(ctx)
+		case err != nil:
+		case a.GroupID == nil:
+			return ErrNoGroup
+		case *a.GroupID != t.GroupID:
+			return ErrMoved
+		case kind == KindAgent && a.AgentID != nil && time.Since(a.LastSeen) < s.OnlineWindow && a.SilentSince == nil:
+			return ErrOnline
+		case kind == KindSensor && a.SensorSeen != nil && time.Since(*a.SensorSeen) < s.OnlineWindow:
+			return ErrSensor
+		default:
+			// 用令牌重新接入是管理员的明确动作：下线的主机就此恢复
+			a, err = a.Update().SetGroupID(t.GroupID).ClearRetiredAt().ClearRetiredBy().ClearRetiredReason().Save(ctx)
+		}
+		return err
+	}); err != nil {
 		return nil, Grant{}, err
 	}
-	if err := tx.EnrollToken.UpdateOne(t).AddUses(1).Exec(ctx); err != nil {
-		return nil, Grant{}, err
-	}
-	if err := tx.Commit(); err != nil {
+	a = a.Unwrap()
+	// 不放进上面的事务：同一令牌批量装机时都要改这一行，会互相冲突
+	if err := s.DB.EnrollToken.UpdateOne(t).AddUses(1).Exec(ctx); err != nil {
 		return nil, Grant{}, err
 	}
 

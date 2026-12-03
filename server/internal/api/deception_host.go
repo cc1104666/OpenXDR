@@ -22,10 +22,11 @@ import (
 	"openxdr/server/ent/decoyenginerelease"
 	"openxdr/server/ent/decoyrevision"
 	"openxdr/server/internal/audit"
+	"openxdr/server/internal/decoy"
 )
 
 // StartDeceptionHost 只在编排注入的 Unix socket 上提供内部调度，不开放网络管理端口。
-func StartDeceptionHost(ctx context.Context, db *ent.Client, socket string) error {
+func StartDeceptionHost(ctx context.Context, db *ent.Client, socket string, store *decoy.Store) error {
 	if socket == "" {
 		return nil
 	}
@@ -62,8 +63,13 @@ func StartDeceptionHost(ctx context.Context, db *ent.Client, socket string) erro
 		listener.Close()
 		return err
 	}
-	server := &http.Server{Handler: HostedDeception(db), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
-	go func() { <-ctx.Done(); _ = server.Close(); _ = listener.Close() }()
+	server := &http.Server{Handler: GateDeception(store, http.StatusForbidden, HostedDeception(db)), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 8192}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error("欺骗引擎控制通道退出", "err", err)

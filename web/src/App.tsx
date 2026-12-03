@@ -13,8 +13,8 @@ function Home() {
   const [params] = useSearchParams()
   const incident = params.get('incident')
   const session = params.get('session')
-  if (incident) return <Navigate to={`/incidents/${incident}`} replace />
-  if (session) return <Navigate to={`/chat/${session}`} replace />
+  if (incident) return <Navigate to={`/incidents/${encodeURIComponent(incident)}`} replace />
+  if (session) return <Navigate to={`/chat/${encodeURIComponent(session)}`} replace />
   return <Navigate to="/chat" replace />
 }
 
@@ -91,6 +91,7 @@ const router = createBrowserRouter([
       { path: 'reports', ...page(() => import('./pages/ReportsPage'), 'ReportsPage') },
       { path: 'tasks', ...page(() => import('./pages/TasksPage'), 'TasksPage') },
       { path: 'findings', ...page(() => import('./pages/FindingsPage'), 'FindingsPage') },
+      { path: 'control', ...page(() => import('./pages/ControlPage'), 'ControlPage') },
       { path: 'memories', ...page(() => import('./pages/MemoriesPage'), 'MemoriesPage') },
       { path: 'approvals', ...page(() => import('./pages/ApprovalsPage'), 'ApprovalsPage') },
       { path: 'rules', ...page(() => import('./pages/RulesPage'), 'RulesPage') },

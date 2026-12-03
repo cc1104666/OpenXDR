@@ -22,6 +22,9 @@ var installPs1 []byte
 //go:embed sensor-install.sh
 var sensorInstallSh []byte
 
+//go:embed sensor-install.ps1
+var sensorInstallPs1 []byte
+
 // Public 免登录的接入端点：安装脚本、agent / sensor 二进制与注册。注册靠令牌鉴权。
 func (s *Service) Public(dists Dists) http.Handler {
 	mux := http.NewServeMux()
@@ -37,8 +40,13 @@ func (s *Service) Public(dists Dists) http.Handler {
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 		_, _ = w.Write(sensorInstallSh)
 	})
+	mux.HandleFunc("GET /api/enroll/sensor-install.ps1", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write(sensorInstallPs1)
+	})
 	mux.Handle("GET /api/enroll/agent/{platform}", serveDist(dists.Agent, "agent"))
 	mux.Handle("GET /api/enroll/sensor/{platform}", serveDist(dists.Sensor, "sensor"))
+	mux.Handle("GET /api/enroll/tray/{platform}", serveDist(dists.Tray, "tray"))
 	mux.HandleFunc("POST /api/enroll/register", func(w http.ResponseWriter, r *http.Request) {
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		var req Request
@@ -50,7 +58,7 @@ func (s *Service) Public(dists Dists) http.Handler {
 		switch {
 		case errors.Is(err, ErrToken):
 			http.Error(w, err.Error(), http.StatusUnauthorized)
-		case errors.Is(err, ErrOnline), errors.Is(err, ErrSensor), errors.Is(err, ErrMoved):
+		case errors.Is(err, ErrOnline), errors.Is(err, ErrSensor), errors.Is(err, ErrMoved), errors.Is(err, ErrNoGroup):
 			http.Error(w, err.Error(), http.StatusConflict)
 		case errors.Is(err, ErrKind):
 			http.Error(w, err.Error(), http.StatusForbidden)

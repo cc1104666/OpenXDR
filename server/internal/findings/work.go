@@ -21,11 +21,33 @@ const FollowupTask = "ops-followup"
 const BatchSize = 3
 const RepairBudget = 3
 
+// RepairBudgetWindow 修复预算的恢复期：距最后一次真实预留超过它，之前的次数不再计入。
+// 构建缓存这类会长回来的问题要周期性回收，终身 3 次用完就只能看着；频率仍由授权冷却限制。
+const RepairBudgetWindow = 7 * 24 * time.Hour
+
+// RepairSpent 当前仍计入预算的修复次数。没记预留时间的旧计数早于恢复期功能上线，按已恢复算
+func (w Work) RepairSpent(now time.Time) int {
+	if w.RepairAt == nil || now.Sub(*w.RepairAt) > RepairBudgetWindow {
+		return 0
+	}
+	return w.RepairAttempts
+}
+
 // Work 只记录当前调查计划与真实引用，不把模型判断当成人工授权。
 type Work struct {
+	BlockerDetail         string      `json:"blocker_detail,omitempty"`
+	RepairCommand         string      `json:"repair_command,omitempty"`
+	RepairMount           string      `json:"repair_mount,omitempty"`
+	PolicyFingerprint     string      `json:"policy_fingerprint,omitempty"`
+	RetryAt               *time.Time  `json:"retry_at,omitempty"`
+	WakeAt                *time.Time  `json:"wake_at,omitempty"`
+	DependsOn             []uuid.UUID `json:"depends_on,omitempty"`
+	DependencyFingerprint string      `json:"dependency_fingerprint,omitempty"`
+	LastWakeReason        string      `json:"last_wake_reason,omitempty"`
 	Version               int         `json:"version,omitempty"`
 	InvestigationAttempts int         `json:"investigation_attempts,omitempty"`
 	RepairAttempts        int         `json:"repair_attempts,omitempty"`
+	RepairAt              *time.Time  `json:"repair_at,omitempty"`
 	VerificationAttempts  int         `json:"verification_attempts,omitempty"`
 	TransportFailures     int         `json:"transport_failures,omitempty"`
 	OriginalTitle         string      `json:"original_title,omitempty"`
@@ -36,15 +58,17 @@ type Work struct {
 	BlockedRounds         int         `json:"blocked_rounds,omitempty"`
 	BlockedReason         string      `json:"blocked_reason,omitempty"`
 	Blocker               string      `json:"blocker,omitempty"`
-	EvidenceCommands      []uuid.UUID `json:"evidence_commands,omitempty"`
-	EvidenceAt            *time.Time  `json:"evidence_at,omitempty"`
-	EvidenceStale         bool        `json:"evidence_stale,omitempty"`
-	RiskSince             *time.Time  `json:"risk_since,omitempty"`
-	RiskObservedAt        *time.Time  `json:"risk_observed_at,omitempty"`
-	RiskKind              string      `json:"risk_kind,omitempty"`
-	RiskTarget            *RiskTarget `json:"risk_target,omitempty"`
-	EscalatedAt           *time.Time  `json:"escalated_at,omitempty"`
-	EscalationNotifiedAt  *time.Time  `json:"escalation_notified_at,omitempty"`
+	// Question 因等管理员作答而阻塞时关联的总控问题编号（Q-…），作答后由总控解除阻塞
+	Question             string      `json:"question,omitempty"`
+	EvidenceCommands     []uuid.UUID `json:"evidence_commands,omitempty"`
+	EvidenceAt           *time.Time  `json:"evidence_at,omitempty"`
+	EvidenceStale        bool        `json:"evidence_stale,omitempty"`
+	RiskSince            *time.Time  `json:"risk_since,omitempty"`
+	RiskObservedAt       *time.Time  `json:"risk_observed_at,omitempty"`
+	RiskKind             string      `json:"risk_kind,omitempty"`
+	RiskTarget           *RiskTarget `json:"risk_target,omitempty"`
+	EscalatedAt          *time.Time  `json:"escalated_at,omitempty"`
+	EscalationNotifiedAt *time.Time  `json:"escalation_notified_at,omitempty"`
 }
 
 type RiskTarget struct {
@@ -88,7 +112,12 @@ func Claim(ctx context.Context, db *ent.Client, session *ent.AgentSession, now t
 		finding.Or(finding.WorkLeaseUntilIsNil(), finding.WorkLeaseUntilLTE(now)),
 	).Where(func(s *sql.Selector) {
 		owned := sql.Table(asset.Table).As("work_asset")
-		s.Where(sql.Exists(sql.Select(owned.C(asset.FieldID)).From(owned).Where(sql.And(sql.ColumnsEQ(owned.C(asset.FieldID), s.C(finding.FieldAssetID)), sql.EQ(owned.C(asset.FieldGroupID), session.GroupID)))))
+		s.Where(sql.Exists(sql.Select(owned.C(asset.FieldID)).From(owned).Where(sql.And(
+			sql.ColumnsEQ(owned.C(asset.FieldID), s.C(finding.FieldAssetID)),
+			sql.EQ(owned.C(asset.FieldGroupID), session.GroupID),
+			sql.IsNull(owned.C(asset.FieldRetiredAt)),
+			sql.IsNull(owned.C(asset.FieldParkedAt)),
+		))))
 		s.ForUpdate(sql.WithLockAction(sql.SkipLocked))
 	}).Order(func(s *sql.Selector) {
 		s.OrderExpr(sql.Expr("CASE " + s.C(finding.FieldSeverity) + " WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END"))
@@ -103,7 +132,9 @@ func Claim(ctx context.Context, db *ent.Client, session *ent.AgentSession, now t
 	}
 	claimed := make([]*ent.Finding, 0, len(rows))
 	for _, f := range rows {
-		allowed, err := tx.Asset.Query().Where(asset.IDEQ(f.AssetID), asset.GroupIDEQ(session.GroupID)).Exist(ctx)
+		allowed, err := tx.Asset.Query().
+			Where(asset.IDEQ(f.AssetID), asset.GroupIDEQ(session.GroupID), asset.RetiredAtIsNil(), asset.ParkedAtIsNil()).
+			Exist(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -120,13 +151,13 @@ func Claim(ctx context.Context, db *ent.Client, session *ent.AgentSession, now t
 		if prior.OriginalProblem == "" {
 			prior.OriginalProblem = f.Detail
 		}
-		prior.Version = 2
+		prior.Version = max(prior.Version, 2)
 		prior.InvestigationAttempts = f.WorkAttempts + 1
 		prior.Stage = "investigating"
 		if prior.Plan == "" {
 			prior.Plan = "先只读复查现状；在明确授权范围内最小修复，再独立验证"
 		}
-		if prior.RepairAttempts >= RepairBudget {
+		if prior.RepairSpent(now) >= RepairBudget {
 			prior.Stage = "monitoring"
 		}
 		if prior.Blocker != "" {
@@ -177,7 +208,7 @@ func Release(ctx context.Context, db *ent.Client, session uuid.UUID, now time.Ti
 			w.TransportFailures++
 		}
 		delay := time.Hour
-		if w.RepairAttempts >= RepairBudget || w.Blocker != "" || f.WorkAttempts >= 3 {
+		if w.RepairSpent(now) >= RepairBudget || w.Blocker != "" || f.WorkAttempts >= 3 {
 			delay = 24 * time.Hour
 		} else if f.WorkAttempts > 1 {
 			delay = 4 * time.Hour
@@ -191,7 +222,7 @@ func Release(ctx context.Context, db *ent.Client, session uuid.UUID, now time.Ti
 		if w.RiskSince != nil && w.EscalatedAt == nil {
 			delay = 15 * time.Minute
 		}
-		next := now.Add(delay)
+		next := EarlierWake(&w, now, now.Add(delay))
 		if f.WorkNextCheckAt != nil && f.WorkNextCheckAt.After(now) && f.WorkNextCheckAt.Before(next) {
 			next = *f.WorkNextCheckAt
 		}
@@ -271,3 +302,13 @@ func BlockedDelay(w *Work, advance bool) time.Duration {
 	}
 	return delay
 }
+
+// Resolution 待办结案的理由口径：修好了（repaired，默认）、本来就不是问题（authorized：人工环境记忆或管理员决定覆盖）、
+// 现象消失了（subsided：服务端按所列规则过去的出现间隔自适应计算安静期）
+type Resolution struct {
+	Kind  string   `json:"kind"`
+	Rules []string `json:"rules,omitempty"`
+}
+
+// ResolutionKinds 合法的结案口径
+var ResolutionKinds = []string{"repaired", "authorized", "subsided"}

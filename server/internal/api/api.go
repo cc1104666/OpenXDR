@@ -18,6 +18,7 @@ import (
 	"openxdr/server/ent"
 	"openxdr/server/ent/alert"
 	entasset "openxdr/server/ent/asset"
+	"openxdr/server/ent/contact"
 	"openxdr/server/ent/incident"
 	"openxdr/server/ent/schema"
 	"openxdr/server/internal/agentchat"
@@ -77,10 +78,11 @@ type incidentSummary struct {
 	Severity int16 `json:"severity"`
 	// 第一条有归属资产的告警所在资产的组，前端按组过滤/展示
 	GroupID *uuid.UUID `json:"groupId"`
-	// 结案信息：谁、何时、为什么
-	Resolution *string    `json:"resolution"`
-	ResolvedBy *string    `json:"resolvedBy"`
-	ResolvedAt *time.Time `json:"resolvedAt"`
+	// 结案信息：谁、何时、为什么、哪条机制
+	Resolution       *string    `json:"resolution"`
+	ResolvedBy       *string    `json:"resolvedBy"`
+	ResolvedAt       *time.Time `json:"resolvedAt"`
+	ResolutionSource *string    `json:"resolutionSource,omitempty"`
 	// ClosureProposal AI 的结案建议，人采纳或忽略
 	ClosureProposal *schema.ClosureProposal `json:"closureProposal"`
 	Work            *schema.IncidentWork    `json:"work,omitempty"`
@@ -112,6 +114,9 @@ type alertRow struct {
 	Automation *automationRef `json:"automation,omitempty"`
 	// 来自容器健康检查（能出现在 incident 里的只有高危例外）
 	Healthcheck bool `json:"healthcheck,omitempty"`
+	// 告警所在主机：跨主机的事件要看得出每条落在哪台上
+	AssetID  *uuid.UUID `json:"assetId,omitempty"`
+	Hostname string     `json:"hostname,omitempty"`
 }
 
 type incidentDetail struct {
@@ -156,12 +161,17 @@ func Handler(db *ent.Client, conn *stdsql.DB, rules sigma.Catalog, hub *response
 	mapTasks(mux, db)
 	mapSSHDecoys(mux, db)
 	mapFindings(mux, db)
+	mapFindingDecisions(mux, db, chat)
 	mapMemories(mux, db)
 	mapReportRender(mux, db)
 	mapReportReads(mux, db)
 
 	mapIncidents(mux, db, rules)
 	mux.HandleFunc("GET /api/assets", listAssets(db))
+	mux.HandleFunc("POST /api/assets/{id}/retire", retireAsset(db, true))
+	mux.HandleFunc("POST /api/assets/{id}/restore", retireAsset(db, false))
+	mux.HandleFunc("POST /api/assets/{id}/park", parkAsset(db, true))
+	mux.HandleFunc("POST /api/assets/{id}/unpark", parkAsset(db, false))
 	mux.HandleFunc("POST /api/assets/export", exportAssets(db))
 	return mux
 }
@@ -239,11 +249,14 @@ func listIncidents(db *ent.Client) http.HandlerFunc {
 			Count      int       `json:"count"`
 			Max        int16     `json:"max"`
 		}
-		_ = db.Alert.Query().
+		if err := db.Alert.Query().
 			Where(alert.IncidentIDIn(ids...)).
 			GroupBy(alert.FieldIncidentID).
 			Aggregate(ent.Count(), ent.Max(alert.FieldSeverity)).
-			Scan(r.Context(), &counts)
+			Scan(r.Context(), &counts); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		countBy := map[uuid.UUID]int{}
 		sevBy := map[uuid.UUID]int16{}
 		for _, c := range counts {
@@ -293,6 +306,7 @@ func getIncident(db *ent.Client, rules sigma.Catalog) http.HandlerFunc {
 			Order(ent.Asc(alert.FieldTs)).
 			Limit(500).
 			WithEvent().
+			WithAsset(func(q *ent.AssetQuery) { q.Select(entasset.FieldID, entasset.FieldHostname) }).
 			All(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -330,6 +344,10 @@ func getIncident(db *ent.Client, rules sigma.Catalog) http.HandlerFunc {
 				row.RuleTitle = a.Detail
 			}
 			row.RuleAuthor = rules.AuthorOf(a.RuleID)
+			row.AssetID = a.AssetID
+			if a.Edges.Asset != nil {
+				row.Hostname = a.Edges.Asset.Hostname
+			}
 			if a.Edges.Event != nil {
 				row.Event = a.Edges.Event.Raw
 			}
@@ -455,7 +473,17 @@ func listAssets(db *ent.Client) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		assets, err := db.Asset.Query().Where(s.asset()...).Order(ent.Asc(entasset.FieldHostname)).All(r.Context())
+		q := db.Asset.Query().Where(s.asset()...)
+		// 下线的主机默认不列出，?retired=1 连同它们一起
+		if r.URL.Query().Get("retired") != "1" {
+			q.Where(entasset.RetiredAtIsNil())
+		}
+		assets, err := q.
+			WithOwnerContact(func(cq *ent.ContactQuery) {
+				// 列表接口绝不查询也不返回邮箱与手机号等个人信息
+				cq.Select(contact.FieldID, contact.FieldName, contact.FieldOrg)
+			}).
+			Order(ent.Asc(entasset.FieldHostname)).All(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -464,6 +492,7 @@ func listAssets(db *ent.Client) http.HandlerFunc {
 			ID        uuid.UUID  `json:"id"`
 			Hostname  string     `json:"hostname"`
 			Os        *string    `json:"os"`
+			OsDisplay *string    `json:"osDisplay"`
 			IPAddrs   []string   `json:"ipAddrs"`
 			AgentID   *uuid.UUID `json:"agentId"`
 			FirstSeen time.Time  `json:"firstSeen"`
@@ -477,11 +506,51 @@ func listAssets(db *ent.Client) http.HandlerFunc {
 			SensorVersion *string         `json:"sensorVersion"`
 			SensorSeen    *time.Time      `json:"sensorSeen"`
 			SensorHealth  json.RawMessage `json:"sensorHealth"`
+			// 下线：时间、操作人与原因，没下线时为空
+			RetiredAt     *time.Time `json:"retiredAt"`
+			RetiredBy     *string    `json:"retiredBy"`
+			RetiredReason *string    `json:"retiredReason"`
+			// 停机保留：管理员确认按计划关机保留，没设时为空
+			ParkedAt     *time.Time `json:"parkedAt"`
+			ParkedBy     *string    `json:"parkedBy"`
+			ParkedReason *string    `json:"parkedReason"`
+			// 资产台账与画像摘要字段（列表可选展示）
+			Role             *string    `json:"role"`
+			Criticality      *int       `json:"criticality"`
+			Location         *string    `json:"location"`
+			CloudRegion      *string    `json:"cloudRegion"`
+			Notes            *string    `json:"notes"`
+			OwnerContactID   *uuid.UUID `json:"ownerContactId"`
+			OwnerContactName *string    `json:"ownerContactName"`
+			OwnerContactOrg  *string    `json:"ownerContactOrg"`
 		}
 		out := make([]assetRow, len(assets))
 		for i, a := range assets {
-			out[i] = assetRow{a.ID, a.Hostname, a.Os, a.IPAddrs, a.AgentID, a.FirstSeen, a.LastSeen, a.GroupID, a.SilentSince, a.AgentVersion, a.CollectorHealth,
-				a.SensorVersion, a.SensorSeen, a.SensorHealth}
+			var ownerName, ownerOrg *string
+			if c := a.Edges.OwnerContact; c != nil {
+				name := c.Name
+				ownerName = &name
+				ownerOrg = c.Org
+			}
+			var cloudRegion *string
+			if len(a.Cloud) > 0 {
+				var cm struct {
+					Region string `json:"region"`
+				}
+				if json.Unmarshal(a.Cloud, &cm) == nil && cm.Region != "" {
+					cloudRegion = &cm.Region
+				}
+			}
+			out[i] = assetRow{
+				ID: a.ID, Hostname: a.Hostname, Os: a.Os, OsDisplay: a.OsDisplay, IPAddrs: a.IPAddrs,
+				AgentID: a.AgentID, FirstSeen: a.FirstSeen, LastSeen: a.LastSeen, GroupID: a.GroupID,
+				SilentSince: a.SilentSince, AgentVersion: a.AgentVersion, CollectorHealth: a.CollectorHealth,
+				SensorVersion: a.SensorVersion, SensorSeen: a.SensorSeen, SensorHealth: a.SensorHealth,
+				RetiredAt: a.RetiredAt, RetiredBy: a.RetiredBy, RetiredReason: a.RetiredReason,
+				ParkedAt: a.ParkedAt, ParkedBy: a.ParkedBy, ParkedReason: a.ParkedReason,
+				Role: a.Role, Criticality: a.Criticality, Location: a.Location, CloudRegion: cloudRegion,
+				Notes: a.Notes, OwnerContactID: a.OwnerContactID, OwnerContactName: ownerName, OwnerContactOrg: ownerOrg,
+			}
 		}
 		writeJSON(w, out)
 	}
@@ -492,7 +561,8 @@ func summarize(inc *ent.Incident, alertCount int, severity int16) incidentSummar
 		ID: inc.ID, CreatedAt: inc.CreatedAt, Status: inc.Status,
 		Title: inc.Title, AiVerdict: inc.AiVerdict, AlertCount: alertCount,
 		Severity: severity, Resolution: inc.Resolution, ResolvedBy: inc.ResolvedBy, ResolvedAt: inc.ResolvedAt,
-		ClosureProposal: inc.ClosureProposal, Work: inc.Work, WorkNextCheckAt: inc.WorkNextCheckAt,
+		ResolutionSource: inc.ResolutionSource,
+		ClosureProposal:  inc.ClosureProposal, Work: inc.Work, WorkNextCheckAt: inc.WorkNextCheckAt,
 		TriagedAt: inc.TriagedAt, TriageCount: inc.TriageCount, Retriage: retriageOf(inc),
 		TriageFailures: inc.TriageFailures, TriageRetryAt: inc.TriageRetryAt,
 		TriageStartedAt: triage.RunningStartedAt(inc, time.Now()),

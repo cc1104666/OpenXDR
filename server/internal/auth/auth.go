@@ -53,8 +53,20 @@ func minRole(method, path string) string {
 	// 同意用户协议、结束首次引导代表整个安装，只有 admin 能做；读取对所有人开放
 	case strings.HasPrefix(path, "/api/setup") && method != http.MethodGet:
 		return "admin"
-	// 情报订阅影响全局检测
-	case strings.HasPrefix(path, "/api/intel/feeds") && method != http.MethodGet:
+	// 自定义规则影响全局检测
+	case strings.HasPrefix(path, "/api/custom-rules") && method != http.MethodGet:
+		return "admin"
+	// 自主响应开关影响全部主机
+	case path == "/api/containments/config":
+		return "admin"
+	// 诱饵功能全局开关：读取开放给已登录用户（前端据此隐藏导航），修改仅全局 admin
+	case path == "/api/deception/config" && method != http.MethodGet:
+		return "admin"
+	// 微步在线外部情报查询允许 analyst 发起
+	case path == "/api/intel/threatbook/lookup" && method == http.MethodPost:
+		return "analyst"
+	// 全局情报与情报订阅的写删影响全局检测与自主封禁，只有 admin 能动
+	case (path == "/api/intel" || strings.HasPrefix(path, "/api/intel/")) && method != http.MethodGet:
 		return "admin"
 	// 任务在某个组上的开关由该组管理员决定，handler 按组检查
 	case strings.HasPrefix(path, "/api/tasks/") && strings.Contains(path, "/groups/") && method == http.MethodPut:
@@ -68,6 +80,18 @@ func minRole(method, path string) string {
 		// Pi 的写权限由具体 handler 按组检查，不能被全局 viewer 角色提前截断。
 	case strings.HasPrefix(path, "/api/agent-sessions"), strings.HasPrefix(path, "/api/command-policies"), path == "/api/inspection-policy", strings.HasPrefix(path, "/api/approvals"), strings.HasPrefix(path, "/api/enroll-tokens"), strings.HasPrefix(path, "/api/host-import/"):
 		return "viewer"
+	case strings.HasPrefix(path, "/api/findings/") && strings.HasSuffix(path, "/decision"):
+		return "viewer" // 执行决定由 handler 核对当前组 admin，不能被全局 viewer 角色提前拦下。
+	case (path == "/api/agent-reports/read" || (strings.HasPrefix(path, "/api/agent-reports/") && strings.HasSuffix(path, "/read"))) && method == http.MethodPost:
+		return "viewer" // 已读标记由 handler 按报告归组校验 viewer
+	case strings.HasPrefix(path, "/api/containments/") && (strings.HasSuffix(path, "/approve") || strings.HasSuffix(path, "/decline")) && method == http.MethodPost:
+		return "viewer" // 自主响应审批由 handler 按资产归组校验 admin
+	case strings.HasPrefix(path, "/api/ssh-keys/") && strings.HasSuffix(path, "/propose-removal") && method == http.MethodPost:
+		return "viewer" // SSH 密钥移除提议由 handler 按资产归组校验 admin
+	case strings.HasPrefix(path, "/api/contacts") && method != http.MethodGet:
+		return "viewer" // 联系人管理由 handler 按目标组校验 admin
+	case strings.HasPrefix(path, "/api/assets/") && strings.HasSuffix(path, "/metadata") && method == http.MethodPut:
+		return "viewer" // 资产元数据编辑由 handler 按资产归组校验 analyst
 	case method == http.MethodGet:
 		return "viewer"
 	default:
@@ -204,7 +228,7 @@ func login(db *ent.Client, w http.ResponseWriter, r *http.Request) {
 
 	ip := clientIP(r)
 	now := time.Now()
-	if loginThrottle.Blocked(ip, now) {
+	if !loginThrottle.Begin(ip, now) {
 		audit.Log(ctx, db, r, "login_throttled", "", "")
 		http.Error(w, "尝试过于频繁，稍后再试", http.StatusTooManyRequests)
 		return

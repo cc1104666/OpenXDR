@@ -2,7 +2,7 @@
 // 用 Pi SDK 驱动默认工具（bash/read/edit/write）+ Skill；沙箱里的 xdr 命令行经 unix socket 把工具请求交给桥，
 // 桥再转成 tool_request 交给平台——平台照常判权、审批、审计，沙箱本身不持有任何平台凭据，也不需要访问平台网络。
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -23,6 +23,21 @@ const isGLM = model => /(^|\/)glm[-_.]/i.test(model);
 
 const textOf = message => (message?.content || [])
   .filter(part => part.type === 'text').map(part => part.text).join('');
+
+// 仅当达到轮次上限且模型正常产出工具调用（非错误/中止的残缺消息）时，才按 max_turns 截停后续轮次
+export function shouldLimitTurn(message, turns, maxTurns) {
+  if (turns < maxTurns) return false;
+  if (!message || message.stopReason === 'error' || message.stopReason === 'aborted') return false;
+  return Array.isArray(message.content) && message.content.some(part => part.type === 'toolCall');
+}
+
+// 统一结算本轮结果：真实 error 绝不被 limited 掩盖；非 max_turns 主动触发的 aborted 同样视为失败
+export function resolveRunOutcome(last, turns, limited) {
+  if (!last || last.stopReason === 'error' || (!limited && last.stopReason === 'aborted')) {
+    throw new Error(last?.errorMessage || 'Pi 未返回有效结果');
+  }
+  return { type: 'result', response: textOf(last), turns, stop_reason: limited ? 'max_turns' : last.stopReason };
+}
 
 // 模型配置按请求现写：GLM 走模板思考并跨轮保留，与在工作站上直接用 Pi 时一致
 function writeModels(request) {
@@ -46,8 +61,14 @@ function writeModels(request) {
     }],
   };
   const path = `${XDR_DIR}/models.json`;
-  writeFileSync(path, JSON.stringify({ providers: { openxdr: provider } }));
+  writeFileSync(path, JSON.stringify({ providers: { openxdr: provider } }), { mode: 0o600 });
   return { path, reasoning: glm };
+}
+
+// 预留与保留量不超过窗口的四分之一：固定值在小窗口下会比窗口还大，每轮都触发压缩
+export function compactionFor(contextWindow) {
+  const quarter = Math.floor(contextWindow / 4);
+  return { enabled: true, reserveTokens: Math.min(16384, quarter), keepRecentTokens: Math.min(20000, quarter) };
 }
 
 // 平台存的消息还原成 Pi 会话条目：按顺序串成一条链
@@ -62,8 +83,7 @@ function entriesOf(messages) {
 }
 
 // xdr 的入口：只接受本轮允许的工具名，参数原样交给平台校验
-function serveXdr(allowed, callTool, signal) {
-  const socket = `${XDR_DIR}/xdr.sock`;
+export function serveXdr(allowed, callTool, signal, socket = `${XDR_DIR}/xdr.sock`) {
   rmSync(socket, { force: true });
   const server = http.createServer((req, res) => {
     const reply = (status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -78,6 +98,7 @@ function serveXdr(allowed, callTool, signal) {
     req.on('end', async () => {
       let call;
       try { call = JSON.parse(Buffer.concat(chunks).toString()); } catch { return reply(400, { error: '请求不是 JSON' }); }
+      if (!call || typeof call !== 'object' || Array.isArray(call)) return reply(400, { error: '请求体必须是 JSON 对象' });
       if (!allowed.has(call.name)) return reply(200, { error: `本轮不允许使用 xdr ${call.name}` });
       try {
         const result = await callTool(randomUUID(), call.name, call.args ?? {}, signal);
@@ -98,13 +119,20 @@ export async function run(request, send, callTool, signal) {
   const maxTurns = request.max_turns ?? 32;
   if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 1000) throw new Error('max_turns 超出范围');
   const allowed = new Set((request.tools || []).map(tool => tool.name));
-  mkdirSync(XDR_DIR, { recursive: true });
+  mkdirSync(XDR_DIR, { recursive: true, mode: 0o700 });
+  chmodSync(XDR_DIR, 0o700);
   mkdirSync(WORK, { recursive: true });
   mkdirSync(AGENT_DIR, { recursive: true });
-  writeFileSync(`${XDR_DIR}/context.json`, JSON.stringify(request.context ?? {}));
+  writeFileSync(`${XDR_DIR}/context.json`, JSON.stringify(request.context ?? {}), { mode: 0o600 });
   const models = writeModels(request);
 
-  const modelRuntime = await ModelRuntime.create({ modelsPath: models.path, authPath: `${XDR_DIR}/auth.json`, allowModelNetwork: false });
+  // ModelRuntime.create 会将 models.json 读入内存，后续不再读盘；加载完立刻删除以防沙箱内工具读取明文 API key。
+  let modelRuntime;
+  try {
+    modelRuntime = await ModelRuntime.create({ modelsPath: models.path, authPath: `${XDR_DIR}/auth.json`, allowModelNetwork: false });
+  } finally {
+    rmSync(models.path, { force: true });
+  }
   const model = modelRuntime.getModel('openxdr', request.model);
   if (!model) throw new Error('模型配置无效');
   const loader = new DefaultResourceLoader({
@@ -118,7 +146,7 @@ export async function run(request, send, callTool, signal) {
     tools: ['read', 'bash', 'edit', 'write'], resourceLoader: loader,
     sessionManager: SessionManager.inMemory(WORK, {}, entriesOf(request.messages)),
     // 长对话交给 Pi 自带的压缩：接近上下文上限时把早先的工具结果总结掉
-    settingsManager: SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 } }),
+    settingsManager: SettingsManager.inMemory({ compaction: compactionFor(model.contextWindow) }),
   });
 
   const xdr = serveXdr(allowed, callTool, signal);
@@ -129,9 +157,12 @@ export async function run(request, send, callTool, signal) {
   let limited = false;
   session.subscribe(event => {
     routing.annotate(event);
-    if (event.type === 'turn_end' && ++turns >= maxTurns) {
-      limited = true;
-      session.abort();
+    if (event.type === 'turn_end') {
+      turns++;
+      if (shouldLimitTurn(event.message, turns, maxTurns)) {
+        limited = true;
+        session.abort();
+      }
     }
     if (!FORWARD.has(event.type)) return;
     if (event.type === 'message_end' && !ROLES.has(event.message?.role)) return;
@@ -145,10 +176,7 @@ export async function run(request, send, callTool, signal) {
     await session.prompt(request.prompt);
     signal?.throwIfAborted();
     const last = session.agent.state.messages.findLast(message => message.role === 'assistant');
-    if (!limited && (!last || ['error', 'aborted'].includes(last.stopReason))) {
-      throw new Error(last?.errorMessage || 'Pi 未返回有效结果');
-    }
-    send({ type: 'result', response: textOf(last), turns, stop_reason: limited ? 'max_turns' : last.stopReason });
+    send(resolveRunOutcome(last, turns, limited));
   } finally {
     globalThis.fetch = originalFetch;
     signal?.removeEventListener('abort', abort);

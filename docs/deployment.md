@@ -13,6 +13,15 @@ docker compose up -d
 
 数据库表由 server 启动时自动创建，无需手动迁移。
 
+从源码 `docker compose` 部署时 `HOST_CREDENTIAL_KEY` 默认为空，控制台（含首次引导）就存不了 AI 模型、外部情报等 API 密钥，
+主机凭据导入和系统集成也不可用。启动前在仓库根目录的 `.env` 里生成一把并妥善备份（丢了已加密的密钥就解不开；HA 各节点须一致）：
+
+```bash
+echo "HOST_CREDENTIAL_KEY=$(openssl rand -base64 32)" >> .env
+```
+
+已经启动过的，加完后再执行一次 `docker compose up -d`（不要只带 server 服务名，否则 web 不跟着重启，控制台可能报 502）。一行安装脚本（[install.md](install.md)）会自动生成，无需此步。
+
 首次启动会创建 `admin` 账号：密码取 `ADMIN_PASSWORD` 环境变量，
 未配置则随机生成并打印在 server 日志里（`docker compose logs server | grep admin`）。
 登录后可在界面里建号，角色三档：admin（用户管理）/ analyst（研判与处置）/ viewer（只读）。
@@ -20,7 +29,7 @@ docker compose up -d
 
 启用告警通知：admin 在控制台「系统设置 → 通知」填入 IM 机器人地址，点「发送测试」确认收到后保存。
 飞书、钉钉和企业微信还会检查 JSON 回执中的业务状态码，非零、缺失或坏回执均视为失败；
-incident 通知失败不会标记已投递，下周期重试。generic Webhook 仅按 HTTP 2xx 确认接收，不能代替群内人工确认。
+同一规则（按事件标题里「规则 @ 主机」的规则部分）15 分钟内只即时推第一条，其余攒起来，到期合成一条汇总（列主机、AI 判定与各自链接）；判恶意或要求审核遏制的从不合并。被合并的事件照常进复核列表；合并状态在进程内，服务重启时攒下未发的不补发。incident 通知失败不会标记已投递，下周期重试。generic Webhook 仅按 HTTP 2xx 确认接收，不能代替群内人工确认。
 飞书回执字段参见[官方自定义机器人文档](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot)。
 研判后的事件、主机失联与恢复、巡检报告都推到这里。benign 判定不推（AI 说是噪声的不打扰人），
 但高危及以上照推并标注「需人工复核」。格式支持 generic / dingtalk / feishu / wecom。
@@ -155,6 +164,23 @@ sudo env SENSOR_IFACE=eth0 OPENXDR_SERVER=http://<server>:8081 ./target/release/
 worker 号即网卡队列号，数量不应超过网卡实际队列数。`SENSOR_GRPC_COMPRESSION=gzip`
 让上行 gRPC 消息走 gzip（默认关闭，server 侧已注册编码器，清空该变量重启即回滚）。
 
+### 受管主机上看到的状态
+
+主机使用者只看得到有限信息：防护在不在运行、和管理平台联不联得上、本机有没有被隔离。看不到告警、规则与配置，
+也没有停止防护的入口——主机上的任何人（包括入侵者）读到的都只有这些。
+
+- agent 在本机开一个只读端点（Linux `/run/openxdr-agent.sock`，所有用户可连；Windows 命名管道 `\\.\pipe\openxdr-agent`，
+  只出不进、拒绝远程客户端），连上写一行 JSON 就关闭，不读任何输入。隔离状态查的是内核里的规则本身
+- `openxdr-agent status`：在终端里看状态；退出码 0 正常、1 需要留意（失联、采集降级）、2 要紧（被隔离、防护没在跑）。
+  agent 启动时写 `/etc/profile.d/openxdr-agent.sh`，交互式登录打印一行状态，`ssh 主机 命令` 这类非交互执行不打印
+- 托盘 `openxdr-tray`：安装脚本顺带装上（Linux 只在有桌面、即存在 `/etc/xdg/autostart` 的主机上装到 `/usr/local/bin`；
+  Windows 装到 `%ProgramFiles%\OpenXDR`——agent 目录放着私钥、普通用户进不去），agent 启动时布置自启
+  （XDG autostart / HKLM `Run`），托盘程序删掉后下次启动撤掉自启。图标随状态变化，失联、降级、被隔离时弹一次通知。
+  Linux 走 StatusNotifierItem（KDE、Xfce 原生支持，GNOME 要装 AppIndicator 扩展），不依赖 GTK
+- 托盘不随 agent 自动升级，更新它要重跑安装脚本；状态协议只增不改，旧托盘读新 agent 照样能用
+- 程序没有代码签名（开源构建不依赖证书）：经安装脚本、SSH、组策略分发不会触发 SmartScreen；
+  Windows 11 开启「智能应用控制」的主机会拦截未签名程序
+
 ### 按主机下发采集配置
 
 采集范围不必编译期写死，可按主机调整：
@@ -207,11 +233,28 @@ server 内置 syslog 接收（同端口 UDP + TCP，RFC3164 与 RFC5424 都支�
 配置 `SYSLOG_ADDR` 启用：
 
 ```bash
-SYSLOG_ADDR=:514 docker compose up -d
+# 仓库部署：显式启用，容器内监听 5514，宿主机默认 514 同时映射 UDP / TCP
+# 宿主机 514 被占用（或要沿用旧版的 1514）时在 .env 设置 SYSLOG_PORT
+docker compose -f docker-compose.yml -f docker-compose.syslog.yml up -d
 
 # 被监控主机把日志转发过来
 echo '*.* @<server>:514' >> /etc/rsyslog.conf && systemctl restart rsyslog
 ```
+
+控制台「系统集成」显示当前 server 节点的 UDP / TCP 监听状态、最近收包时间、
+收到的报文、队列满丢弃、成功入队、入队失败与未匹配资产计数。
+计数从节点启动起累计，集群不合并；成功入队不代表已经落库。
+TCP 当前使用换行分帧；不支持 TLS Syslog 与 RFC6587 octet-counting。
+仅向可信转发源开放接收端口。`@@<server>:514` 表示 rsyslog 使用 TCP，`@` 表示 UDP。
+旧版本 Syslog 编排默认映射宿主机 1514；升级后转发设备要改指 514，
+或在 `.env` 设 `SYSLOG_PORT=1514` 保持原端口。
+
+报文归属资产时先看源 IP：源 IP 是已登记资产就归它，报文里的 hostname 不作数，
+免得一台已纳管主机伪造 hostname 把日志嫁祸给别的主机；源 IP 不是已登记资产时才按 hostname 匹配。
+经集中转发器（rsyslog relay、日志网关）汇聚的日志源 IP 都是转发器：转发器本身没登记成资产时照常按 hostname 归属，
+不用配置；**转发器本身也是资产（装了 agent）时**，要把它写进 `SYSLOG_TRUSTED_RELAYS`（逗号分隔 IP/CIDR，
+在 `.env` 设置后重建 server 容器），否则它转发的所有设备日志都会算到转发器头上。只填真正的转发器：
+列进去的地址发来的报文可以自称任何 hostname。
 
 日志按主机名归属资产，主机名对不上时退回源 IP 匹配，两者都对不上则归入
 统一的未归属 incident。同一主机反复报同一条日志只留一行告警并计数。
@@ -219,7 +262,31 @@ echo '*.* @<server>:514' >> /etc/rsyslog.conf && systemctl restart rsyslog
 规则里用 `logsource.category: application` 匹配这类事件，字段路径见
 `rules/lnx_ssh_auth_failure.yml`。
 
+### ntopng / nProbe 流量
+
+控制台「系统集成」启用 `flows:write` 并唯一绑定组，签发 Token 后通过 HTTPS 导入标签式 JSON。
+无需增加监听端口。支持 IPv4 / IPv6、协议、端口、首包时间和双向流量计数。
+配置与导入工具见 [流量接入说明](../integrations/flows/README.md)。
+
 ## 威胁情报
+
+### 微步在线按需 IP 分析
+
+在「系统设置 → 外部情报查询」填写微步 API Key，再到「威胁情报」输入公网 IPv4 / IPv6。
+需要 analyst 或 admin 权限。平台调用官方 `/v3/ip/query`，仅发送所查询的 IP，
+不使用只适用于入站访问来源的 IP 信誉接口。密钥通过 POST 表单发送，不进入 URL；禁止跟随重定向。
+内网、回环、链路本地与常见保留地址不发送。未配置密钥时不请求供应商。
+
+查询结果保留供应商判定标签和原始依据、查询与缓存到期时间；无标签不代表安全。
+成功结果在 PostgreSQL 缓存 24 小时；额度先预留，跨节点共享，未知响应和失败也占本地额度。
+原始缓存保留两天，后续新查询时清理。供应商 429 或业务错误不记成安全结果，也不缓存。
+外部查询与失败都记审计；不会因供应商标签直接新增检测或触发处置。
+分析员可复核后人工加入 IOC 库，级别 4、有效期 1 天，已有同值 IOC 不覆盖。
+
+接口须在微步侧开通 IP 分析权限，并按供应商要求绑定 server 的出口公网 IP。
+官方协议见 [微步 IP 分析](https://x.threatbook.com/apiDocs/ip/query)。
+
+### IOC 库与订阅
 
 内置 IOC 库：恶意 IP / 域名 / 文件哈希。三路事件（EDR / NTA / 日志）入库时
 自动与情报碰撞，命中即产生告警，走与规则告警相同的去重、抑制与关联链路。
@@ -227,12 +294,19 @@ echo '*.* @<server>:514' >> /etc/rsyslog.conf && systemctl restart rsyslog
 哈希情报撞的是 agent 随进程事件上报的 exe SHA-256（同一二进制只算一次，缓存按 mtime 失效）。
 
 **情报订阅**：内置 abuse.ch Feodo Tracker（僵尸网络 C2 IP）、ThreatFox
-（近期恶意软件 IP / 域名 / 哈希）、URLhaus（恶意软件分发域名）与 Emerging Threats
-（失陷主机 IP）四个公开源，默认全部开启，server 单活每 `INTEL_FEED_INTERVAL_HOURS`
+（近 14 天恶意软件 IP / 域名 / 哈希）、URLhaus（恶意软件分发域名）与 Emerging Threats
+（失陷主机 IP）四个公开源默认开启，server 单活每 `INTEL_FEED_INTERVAL_HOURS`
 （默认 6）小时拉取一次。内网与保留地址不入库；ThreatFox 的 URL 只收主机是 IP 的，
-挂在 GitHub 之类公共平台上的恶意 URL 若按主机名入库会误伤正常访问。手工录入的同值情报
+挂在 GitHub 之类公共平台上的恶意 URL 若按主机名入库会误伤正常访问；ThreatFox 认证导出是半年全量，
+只取其中最新一条往前 14 天内首次出现的条目。手工录入的同值情报
 优先；源里撤下的条目约两天后到期失效，关掉的源立即清空。在「威胁情报」页可逐个开关、
 立即同步，并直接看到哪些订阅情报命中过。server 需要能访问这些源（可经 `HTTPS_PROXY`）。
+
+另有可选源 NetAPI：近 48 小时攻击过蜜罐传感器的 IPv4，以 SSH、RDP、数据库等服务的口令猜解为主，
+每小时更新，免费、无需密钥。它**默认关闭**，需在「威胁情报」页手动打开；从没保存过订阅开关的新安装也不会自动拉取。
+它适合检测来自互联网的入站连接；开放 SSH 等公网端口的主机会持续命中互联网背景噪声，告警会明显增多。
+与其他源一样，内网与保留地址不入库。数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可提供，
+使用时需注明来源，控制台在该源旁链接其[说明页](https://netapi.com/compromised-ips/)。
 
 ThreatFox 与 URLhaus 需要 abuse.ch Auth-Key。在「系统设置 → 外部情报查询」保存密钥，
 或设置 `ABUSE_CH_AUTH_KEY`；控制台保存的值优先，清空后不再回退环境变量，点击恢复默认才重新使用环境变量。
@@ -273,6 +347,23 @@ curl -X POST http://localhost:8080/api/intel/import \
 | 全局开关 | `RESPONSE_ENABLED` 默认 false，不开则一律拒绝下发 |
 | 指令签名 | 每条指令用 `COMMAND_SIGNING_KEY_FILE` 的 Ed25519 私钥签进绑定目标 agent、一小时有效的信封；agent 只执行验签通过的指令 |
 | 隔离自保 | 未配置 `ISOLATION_ALLOW` 时 agent 拒绝隔离——隔离后收不到解除指令只能人工上机 |
+| 禁止执行的签名闸门 | Windows 的「禁止执行」按文件内容拦截（同一内容的所有拷贝一起拦），agent 拒绝拦截有有效数字签名的文件，以免把 powershell.exe 这类系统程序封掉 |
+
+**禁止执行（仅 Windows）**：用系统自带的 WDAC（App Control for Business）按 Authenticode 与页哈希拒绝执行，
+内核的代码完整性模块执行拦截，不需要驱动或证书；策略放进 `CiPolicies\Active` 经 WMI 刷新，免重启生效
+（Windows 10 1903 / Server 2019 起）。本机只维护一份 OpenXDR 自己的「允许全部 + 拒绝规则」基础策略
+（策略 ID `{A61AFF97-CF54-413D-875E-3E204EA34241}`，状态在 `%ProgramData%\OpenXDR\exec-block.xml`），
+不影响别的程序；解除按原路径删掉对应规则再刷新，不卸载策略（老系统卸载要重启）。Linux 主机可下发同名指令，目标使用规范绝对路径；Linux agent 需带 `execblock` 特性，并在支持 BPF LSM、BTF 与 IMA 文件哈希的内核上运行；缺少构建特性返回 unsupported，加载或哈希失败返回 failed。未知系统与路径不匹配在 server 下发前拒绝。
+
+**Linux 执行拦截**：`cargo build --locked --features execblock`（可与 `ebpf` 组合），构建机需支持 BPF target 的 Clang，可通过 `BPF_CLANG` 指定。发布包启用此特性。运行时需要 root 或相应 BPF 权限、内核 BTF、启用 BPF LSM（`/sys/kernel/security/lsm` 包含 `bpf`）以及 `bpf_ima_file_hash` helper 与 IMA 支持。agent 不自动修改内核启动参数。
+
+执行前在 sleepable `bprm_check_security` hook 按 IMA 内容哈希匹配，覆盖复制、重命名后的同内容文件；安装规则前通过完整打开文件后的只读 `file_ioctl` 探测真实内核哈希。系统目录和 agent、shell、env、systemctl 的内容副本拒绝封锁。它不是完整的软件包信任数据库，管理员仍须确认目标不是业务依赖。解释器直接读取脚本（如 `bash script.sh`）、现有进程和动态库加载不属于此 hook 的拦截范围。
+
+规则保存在 agent 配置旁的 `exec-block.json`（0600），解除按下发时的原路径删除该路径的全部历史摘要，无需原文件仍存在。同内容还有其他路径规则时继续拦截。启动时从持久状态恢复；内核哈希算法改变或状态损坏会明确报错，不宣称恢复成功。当前 link 随 agent 进程退出释放，agent 停机至恢复完成之间没有此项保护，重启前不能把历史 succeeded 回执当成实时防护状态。
+
+启用规则后，内核无法计算执行文件的哈希时按 EACCES 拒绝执行；应先在同内核、同文件系统的专用测试主机验证，避免影响正常程序。真机回归命令：`cargo test --features execblock respond::execblock_linux::tests::kernel_blocks_copies_and_restores -- --ignored --exact`，测试给 ELF 副本追加唯一尾部数据，仅拦截该测试样本及其副本，并验证原 `/bin/true` 仍可运行。该测试不在开发机自动执行。
+
+2026-11-09 已在 `6.1.0-53-cloud-amd64`、BPF LSM + IMA SHA-256 内核上通过此真机回归：复制前后、重命名、软硬链接均按内容拦截，内容改变与原版系统程序可执行；重复下发、状态保存失败保留旧策略、同内容多路径引用、原文件删除后的恢复和解除均通过。测试结束后枚举内核 BPF 程序，确认没有 `deny_execution` / `probe_hash` 残留，并清理临时文件。同日在同一内核、Docker overlayfs 存储驱动上验证：规则生效期间 `docker exec` 与 `docker run`（runc 经 memfd 执行自身副本、容器程序在 overlayfs 上）都能正常执行，回归命令 `OPENXDR_TEST_CONTAINER=<运行中的容器> OPENXDR_TEST_IMAGE=<本地镜像> cargo test --features execblock containers_still_run_while_a_rule_is_active -- --ignored`。其他内核与文件系统仍需运行同一回归验证。
 
 ```bash
 RESPONSE_ENABLED=true COMMAND_SIGNING_KEY_FILE=/certs/command-signing.key \
@@ -368,6 +459,8 @@ server 全部通过环境变量配置，均有默认值：
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `DATABASE_URL` | `postgres://openxdr:openxdr@localhost:5432/openxdr?sslmode=disable` | 数据库连接串 |
+| `DB_MAX_OPEN_CONNS` | 35 + `QUEUE_SHARDS` + 32（默认 99） | 单个 server 节点的数据库连接上限。35 是单活任务租约数：拿到租约的节点每个任务长期占一条连接；`QUEUE_SHARDS` 是事件写入并发；余下 32 条给 API 与各任务的查询。多节点时各节点上限之和不要超过 PostgreSQL 的 `max_connections` |
+| `DB_MAX_IDLE_CONNS` | `40` | 连接池保留的空闲连接数，不超过 `DB_MAX_OPEN_CONNS` |
 | `NATS_URL` | 空（单机直连） | NATS 地址；配置后启用 JetStream 持久队列，多个地址用逗号分隔 |
 | `QUEUE_SHARDS` | `32` | 事件一致性分片数；同一资产保持有序 |
 | `QUEUE_BATCH_SIZE` | `1` | 同资产批消息最大事件数（1..64）；全部服务端升级到支持批消息的版本后可设为 64。仍保持每分片一条在途消息，整批原子提交；单个批消息不超过 256 KiB，超大单事件保持原格式。 |
@@ -393,10 +486,12 @@ server 全部通过环境变量配置，均有默认值：
 | `CORRELATE_RECUR_HOURS` | `24`（0 关闭） | 同资产同规则同实体的复发并回未结案事件的最长跨度（从事件创建起算） |
 | `CORRELATE_RECUR_COARSE` | `1` | 进程类告警的复发再按粗键归并：同用户、同父进程映像、同映像，命令行不同也并；解释器与命令包装器仍只按完整命令行，首次出现（`xdr:new-process`）按主机+用户+父进程并。0 关闭 |
 | `AI_MODEL` | 空（不启用） | 事件研判与资产标注的模型名。**`AI_*`、`PI_MODEL`、`VT_API_KEY`、`IPINFO_PTR`、`VT_ALERT_MIN_ENGINES` 也能在控制台「系统设置 → AI 模型 / 外部情报」里改**，保存过的项以控制台为准、十几秒内全集群生效，环境变量只是首次部署的默认值；控制台保存的密钥用 `HOST_CREDENTIAL_KEY` 加密，没配这把钥匙时只能用环境变量提供密钥 |
-| `AI_TEMPLATE_NO_THINKING` | `false` | 自部署 vLLM 使用无法识别的模型名（如 `/model`）时设为 `true`，对请求关闭思考的调用同时发送 `thinking=false` 与 `enable_thinking=false` 模板参数。已识别模型沿用原协议；不影响未请求关闭思考的调用。仅支持环境变量，修改后需重建 server 容器；单机、安装版、HA 与 cluster Compose 均透传 |
+| `AI_TEMPLATE_NO_THINKING` | `false` | 自部署 vLLM 使用无法识别的模型名（如 `/model`）时设为 `true`，对请求关闭思考的调用（含本机 runner 的 Pi 会话，不含沙箱会话）同时发送 `thinking=false` 与 `enable_thinking=false` 模板参数。已识别模型沿用原协议；不影响未请求关闭思考的调用。仅支持环境变量，修改后需重建 server 容器；单机、安装版、HA 与 cluster Compose 均透传 |
 | `AI_BASE_URL` | `http://localhost:11434/v1` | OpenAI 兼容端点 |
+| `AI_TIMEOUT_SECONDS` | `300` | 单次模型请求超时。自部署模型推理慢（开着思考、多人共用）就调大，如 900；推理没在超时内跑完不算研判失败，稍后用同样的上下文重试 |
 | `AI_RETRIAGE_COOLDOWN_MINUTES` | `30` | 已研判的事件又并入普通新证据时，距上次研判至少隔这么久才重研判，冷却期内的新告警到期一次带上；级别升高或头一回出现情报命中、凭据窃取等高危类告警时不等。默认 30：生产上被系统例行变更反复并入的事件每几分钟来一批告警，不限流时一天能被重研判几十次、把慢模型的研判名额占满；30 分钟把它压到每小时至多两次，又不至于让真实攻击的后续动作晚太久才被重新定性（升级类本来就立即重判）。只认环境变量，控制台不可改 |
-| `SYSLOG_ADDR` | 空（不启用） | syslog 监听地址，如 `:514`。UDP 与 TCP 同时监听 |
+| `SYSLOG_ADDR` | 空（不启用） | syslog 监听地址，如 `:5514`（容器以非 root 运行，用 1024 以上端口；Syslog 编排已设好）。UDP 与 TCP 同时监听 |
+| `SYSLOG_TRUSTED_RELAYS` | 空 | 受信 syslog 转发器，逗号分隔的 IP 或 CIDR（如 `10.0.0.5,10.2.0.0/24`）。从这些地址来的报文按报文里的 hostname 归属资产；其余来源按源 IP 归属，源 IP 不是已登记资产时才看 hostname。格式不对 server 拒绝启动。见[日志接入](#日志接入) |
 | `SUPPRESSION_RELOAD_SECONDS` | `30` | 抑制规则重载与命中计数回写周期 |
 | `INTEL_RELOAD_SECONDS` | `30` | 威胁情报重载与命中计数回写周期 |
 | `WEBHOOK_MIN_SEVERITY` | `0` | 低于该级别的事件不推送（1 信息 ~ 5 严重），0 表示全推。控制台保存过通知配置后以控制台为准 |
@@ -404,7 +499,7 @@ server 全部通过环境变量配置，均有默认值：
 | `HOST_CREDENTIAL_KEY` | 空 | 文档导入凭据的 AES-256-GCM 密钥，base64 编码 32 字节；HA 节点必须一致。也是系统集成的前提：集成 API 游标密钥由它派生，Webhook 签名密钥用它加密 |
 | `INTEGRATION_WEBHOOK_ALLOW` | 空（用控制台） | 可选锁定值：事件推送内网放行清单（逗号分隔的精确域名/CIDR）。配置后控制台「内网推送放行」只读，见[外部系统集成 API](#外部系统集成-api) |
 | `ENROLL_SSH_ENABLED` | `false` | 允许组管理员使用保存凭据进行 SSH 纳管 |
-| `DECOY_SSH_ENABLED` | `false` | 允许组管理员通过已保存凭据安装 Linux 专用诱饵；要求 systemd 250+、独立核对的 SSH 指纹、凭据加密密钥与 HTTPS `ENROLL_PUBLIC_URL` |
+| `DECEPTION_ENABLED` | 空（控制台决定，默认关） | 诱饵与欺骗防御全局开关（取代旧的 `DECOY_SSH_ENABLED`）。平时在「系统设置 → 功能开关」由全局 admin 开关并记审计；设为 `true` / `false` 即锁定，控制台只读。关闭时隐藏导航、拦截管理/远程安装（404）与运行端/托管引擎接入（403）。远程安装 Linux 专用诱饵仍要求 systemd 250+、独立核对的 SSH 指纹、凭据加密密钥与 HTTPS `ENROLL_PUBLIC_URL` |
 | `DECOY_DIST_DIR` | 镜像中 `/opt/openxdr/decoy-dist`，裸机为空 | 诱饵静态 ELF 安装包目录，固定文件名 `decoyhost-linux-amd64` / `decoyhost-linux-arm64`；不接受用户提供的下载地址 |
 | `ENROLL_PUBLIC_URL` | 空 | 被纳管主机可访问的可信 HTTPS 控制台地址 |
 | `ENROLL_GRPC_URL` | 空（不启用在线接入） | 写进 agent 配置的 gRPC 地址，主机上必须能访问 |
@@ -417,19 +512,33 @@ server 全部通过环境变量配置，均有默认值：
 | `INTEL_FEED_INTERVAL_HOURS` | `6` | 情报订阅同步周期（小时），订阅条目有效期为它的 8 倍 |
 | `RESPONSE_ENABLED` | `false` | 是否允许下发响应指令；开启后人工处置、Pi 命令、定时任务与自动响应下发的指令都会真执行 |
 | `ISOLATION_ALLOW` | 空 | 隔离主机时放行的地址，必须包含 server 的 gRPC 端点 |
-| `SSH_MANAGEMENT_NETWORKS` | 空 | SSH 管理来源的 IP 或 CIDR，多个值以逗号分隔。平台拒绝封禁与这些网段重叠的目标。配置后封禁仅接受 IP 或 CIDR，避免 Agent 端域名解析命中管理地址。多节点须使用相同配置 |
+| `SSH_MANAGEMENT_NETWORKS` | 空 | SSH 管理来源的 IP 或 CIDR，逗号分隔。封禁目标与管理网段重叠时拒绝下发；配置后仅接受明确的 IP 或 CIDR。多节点使用同一配置 |
 | `COMMAND_SIGNING_KEY_FILE` | 空 | 响应指令签名私钥（PKCS#8 PEM Ed25519，`gencerts` 生成）。开启 `RESPONSE_ENABLED` 时必须配置，否则启动失败；未开启时配了也会下发公钥，让 agent 提前固定 |
-| `AUTO_RESPONSE_ENABLED` | `false` | AI 研判高置信度 malicious 时真实隔离涉事主机（依赖 `RESPONSE_ENABLED`，每次决策落审计） |
-| `AUTO_RESPONSE_MIN_CONFIDENCE` | `90` | 触发自动响应的置信度门槛 |
-| `AUTO_RESPONSE_EXEMPT` | 空 | 逗号分隔的主机名，绝不自动隔离 |
-| `CONTAINMENT_ENABLED` | `false` | 自主响应。规则识别的封禁目标展示在「自主响应 → 待审批」，由资产所属组的管理员在 1 小时内批准或拒绝。批准后从批准时间起算封禁租约，到期自动解除。依赖 `RESPONSE_ENABLED`，见 [自主响应设计](autonomous-response-design.md) |
-| `CONTAINMENT_SCOPE` | `lab` | `lab` 只处置涉及实验等级主机的攻击（上线初期），`all` 不限 |
+| `AUTO_RESPONSE_ENABLED` | `true` | AI 研判恶意且高置信度时按证据自动执行最小处置；`false` 改为全部等组管理员批准（依赖 `RESPONSE_ENABLED` 与自主响应开关，见 detection.md） |
+| `AUTO_RESPONSE_MIN_CONFIDENCE` | `90` | 自动处置的置信度门槛 |
+| `RESPONSE_PROPOSE_MIN_CONFIDENCE` | `70` | 可疑结论提出处置等批准的置信度门槛 |
+| `RESPONSE_PROPOSAL_TTL_HOURS` | `1` | 待审批处置的有效期，过期作废。自主响应识别出的封禁目标由资产所属组管理员批准，批准后开始计算租约 |
+| `AUTO_RESPONSE_EXEMPT` | 空 | 逗号分隔的主机名：只提出处置、不自动执行 |
+| `CONTAINMENT_ENABLED` | 空（控制台决定，默认关） | 自主响应：规则识别的封禁目标进入待审批；其他处置按角色与处置等级执行。依赖 `RESPONSE_ENABLED`，见 [自主响应设计](autonomous-response-design.md)。平时在「自主响应」页由全局 admin 开关，各节点 5 秒内生效、记审计；设了这个变量（`true` / `false`）就是锁定值，控制台只读。关闭只停新处置，已生效的照常按租约到期复核或解除 |
+| `CONTAINMENT_SCOPE` | 空（控制台决定，默认 `lab`） | `lab` 只处置涉及实验等级主机的攻击（上线初期），`all` 不限；同样可在「自主响应」页改，设了即锁定 |
+| `CONTAINMENT_EDGE_HOSTS` | 空（不启用） | 边界网关的主机名，逗号分隔（如 `gateway`）：自主响应封锁公网地址时，在这些主机上一并封锁。网关须装 agent，建议处置等级设为核心 |
+| `AUTHENTIK_URL` | 空 | Authentik 实例根地址（HTTPS），与下面的处置令牌一起配才启用 SSO 接入 |
+| `AUTHENTIK_RESPONSE_TOKEN` | 空 | Authentik 服务账号的 API 令牌，只需「查看事件、查看用户、修改用户、查看与删除会话」：拉登录事件、爆破得手时停用账号并作废它已登录的会话 |
+| `AUTHENTIK_ASSET` | 空 | 运行 Authentik 的资产主机名（如 `gateway`）：SSO 登录事件挂在它名下，进爆破得手等检测 |
+| `AUTHENTIK_PROTECTED` | 空 | 逗号分隔的用户名：永远不自动停用（超级管理员与服务账号本来就不停用） |
+| `MAINTENANCE_WINDOW` | 空（不启用） | 夜间维护窗口，如 `02:00-05:00`：窗口内逐台装安全更新（unattended-upgrades），需要重启就重启，agent 回来、启动 ID 变了、重启前在跑的容器也都回来了（不论重启策略，`--rm` 的一次性容器除外；策略为 `no` 的不会自己回来，按重启前留在主机 `/var/lib/openxdr/maintenance-running` 的名单 `docker start`），才轮下一台；跑 OpenXDR server 的平台节点放最后、一晚一台、另一台须在线；有一台 15 分钟没回来当晚停手并通知。只下发写死的固定命令。需要 `RESPONSE_ENABLED`。平台节点先装更新，确认需要重启、且是数据库主节点时，才经 Patroni 计划内切到健康的另一台，并等 agent 重连后再下发重启（需 `PATRONI_RESTAPI_PASSWORD`），没有健康从节点就当晚停手 |
+| `MAINTENANCE_TZ` | `Asia/Shanghai` | 维护窗口的时区 |
+| `DISPLAY_TZ` | `Asia/Shanghai` | AI 研判与助手写给人看的时间所用时区（证据与接口里的时间一律是 UTC） |
+| `MAINTENANCE_EXCLUDE` | 空 | 逗号分隔的主机名：永远不做夜间维护（如 PVE 宿主机） |
+| `MAINTENANCE_PATRONI_USER` | `patroni-admin` | 夜间维护切换数据库主节点用的 Patroni 接口账号（密码取 `PATRONI_RESTAPI_PASSWORD`） |
 | `CONTAINMENT_TTL_HOURS` | `24` | 处置租约长度，从最后一条证据算起；证据持续就续期。到期时配了模型先请 AI 复核（解除或续期，出错按续期、一小时后再问），没配模型直接解除；租约最长 7 天 |
 | `SELFWATCH_PATRONI_URL` | 空（HA 编排默认 `http://127.0.0.1:8008/config`） | 自身监控：每分钟读本机 Patroni 动态配置与基线比对，被改就出 `xdr:control-plane-change` 告警（改 pg_hba、`*_command`、预加载库等 5 级，其余 3 级）。不配只检查平台节点 agent 掉线（`xdr:core-agent-silent`，4 级） |
 | `CONTAINMENT_MAX_PER_HOUR` | `10` | 一小时内最多生效的自动处置数，超出熔断（只记录不执行）；另有组内同时隔离不超过纳管主机 20% 的上限 |
 | `UEBA_LEARNING_DAYS` | `7` | 首次出现检测的按资产学习期 |
 | `BEACON_ENABLED` | `1` | 外联心跳检测（新出现的规律公网外联），0 关闭 |
 | `COLLECTOR_DROP_ALERT` | `1000` | 一分钟内丢弃这么多事件就推「采集异常」，0 不看丢事件；采集器降级或缓存写不进去照常推送 |
+| `PI_MAX_OUTPUT_TOKENS` | `32768` | Pi 每次模型调用的输出上限（含思考），1–65536，本机 runner 与沙箱共用；不合法时 server 拒绝启动。模型服务因上下文或输出上限较小报 400 时调小（旧版默认安装是 8192）。仅支持环境变量 |
+| `PI_CONTEXT_WINDOW` | `0` | 模型的上下文窗口（token）：0 用默认值（本机 runner 128000，沙箱 131072），或 16384–4194304；不合法时 server 启动失败。应与模型服务的实际上限一致：设大了，服务端可能拒绝请求；设小了，会更早折叠或压缩历史。本机 runner 为回复预留 `PI_MAX_OUTPUT_TOKENS`（最多窗口的四分之一），放不下时先折叠较早的工具结果，再从最早的开始整轮省略，仍放不下就报错 |
 | `PI_HISTORY_FOLD_KB` | `64` | Pi 会话历史超过这么多 KB 时折叠较早的工具结果再发给模型，0 不折叠 |
 | `VULN_SYNC_HOURS` | `24` | 漏洞库（OSV）同步周期，0 关闭 |
 | `VULN_OSV_URL` | `https://osv-vulnerabilities.storage.googleapis.com` | OSV 下载地址，可指向内网镜像 |
@@ -443,15 +552,20 @@ server 全部通过环境变量配置，均有默认值：
 | `IPDB_DIR` | 空（镜像内 `/opt/openxdr/ipdb`） | 离线 IP 归属库目录（DB-IP Lite 的 `dbip-asn-lite.mmdb`、`dbip-country-lite.mmdb`，CC BY 4.0），本地查 AS 与国家、不外发地址；发版镜像自带一份，缺库时归属留空并在启动日志说明。用 `openxdr-ipdb -dir <目录>` 更新，替换后自动加载，见 [资产图谱](asset-map.md#离线归属库) |
 | `IPINFO_PTR` | `true` | 对资产连过的与告警里出现的公网地址做反向解析（PTR），结果缓存，供图谱展示与 AI 标注认地址；内网没有外部解析时可设 `false` |
 | `VT_ALERT_MIN_ENGINES` | `3` | VirusTotal 判恶意的引擎数达到该值，就把地址加入威胁情报（来源 virustotal，随缓存期到期），之后再有主机连它即按情报命中告警；重查后不再达到即失效，人工录入的同一地址不动；0 关闭 |
+| `THREATBOOK_API_KEY` | 空 | 微步在线 IP 分析 Key，可在控制台「系统设置 → 外部情报查询」加密保存覆盖。情报页按需查询公网 IP，不自动批量发送资产地址；需要供应商 IP 分析接口授权及出口 IP 绑定 |
+| `THREATBOOK_PER_MINUTE` / `THREATBOOK_PER_DAY` | `5` / `100` | 微步查询的本地额度（集群共享，UTC 分钟/日期重置），0 或负数拒绝新查询；24 小时缓存命中不消耗额度，失败请求保守计入额度。供应商另有实际额度限制 |
 | `VT_API_KEY` | 空 | VirusTotal API key。配置后查询公网地址的归属、国家、恶意判定与历史解析域名；**会把资产连过的、告警里出现的公网 IP 发给 VirusTotal**，不配置则不查 |
 | `VT_PER_MINUTE` / `VT_PER_DAY` | `4` / `500` | VirusTotal 查询限额（默认按免费额度），撞到 429 自动等下一分钟 |
 | `IPINFO_TTL_DAYS` | `7` | 公网地址信息的缓存期（天），到期重查 |
 | `ASSET_ANNOTATE_REFRESH_HOURS` | `24` | 资产 AI 标注的定时刷新周期（小时），0 表示只在事实变化或人工要求时标注；需配置 `AI_MODEL`，见 [资产图谱与攻击面](asset-map.md) |
 | `AUTO_CLOSE_BENIGN_DAYS` | `7` | 已由自治计划接管的良性事件创建超过 N 天后，每小时复核当前有效结案提案；仅独立结案审计通过才按 `false_positive` 结案。缺证、无提案、审计失败或拒绝均保留；0 关闭到期扫描（不关闭独立提案复核服务） |
-| `FP_SUPPRESS_MIN_COUNT` | `5` | 误报统计：近窗口内同一规则在同一主机上被人判误报至少这么多次（采纳 AI 结案建议与系统自动结案不计入），且满足误报率、期间无属实时，生成抑制草案交 AI 审计员评审；0 关闭。口径见 [detection.md](detection.md#抑制serverinternalsuppress) |
+| `ATTEMPT_QUIET_HOURS` | `6` | 认证失败族确定性未得手核验的静默期（小时）：全部来源为外部公网地址、核验窗口 `[首次失败 - 1h, max(now, 末次失败 + 24h)]` 无任何同来源成功认证与后续告警、采集完整且安静满该时长后，按 `closed`（`resolution_source="attempt_verified"`）自动结案，并归并公网认证入口加固建议待办；同来源后来出现成功登录或新告警自动重开；0 关闭 |
+| `ATTEMPT_CHECK_SECONDS` | `120` | 认证尝试结果核验与静默后成功登录重开扫描周期（秒），多节点经租约单活运行 |
+| `FP_SUPPRESS_MIN_COUNT` | `5` | 误报统计：近窗口内同一规则在同一主机上被人判误报至少这么多次（采纳 AI 结案建议与系统自动结案不计入），且满足误报率、期间无属实时，生成抑制草案交 AI 审计员评审；AI 反复研判良性的模式另出只能由人批准的草案；0 两路都关闭。口径见 [detection.md](detection.md#抑制serverinternalsuppress) |
 | `FP_SUPPRESS_MIN_RATIO` | `90` | 误报率下限（%）：误报 /（误报 + 属实 + 未结案） |
 | `FP_SUPPRESS_WINDOW_DAYS` | `30` | 统计窗口（天） |
 | `FP_SUPPRESS_DAYS` | `30` | 草案建议的有效期（天，1–90），批准时从批准那一刻起算 |
+| `SUPPRESSION_RETRO_CLOSE_MINUTES` | `10` | 抑制生效后回头结案的周期（分钟）：全部告警被生效抑制覆盖、研判良性的未结案事件按抑制口径结案；0 关闭 |
 | `AUTOMATION_AUTO_ENABLED` | `true` | 已知自动化的自动识别总开关；`false` 时不新识别、不续期，但照常按结论停用已识别的条目并通知。条件见 [detection.md](detection.md#自动识别) |
 | `AUTOMATION_AUTO_WINDOW_DAYS` | `7` | 统计登录规律与告警结论的窗口（天） |
 | `AUTOMATION_AUTO_MIN_DAYS` / `AUTOMATION_AUTO_MIN_LOGINS` | `3` / `20` | 窗口内至少几天有登录、共至少几次登录（天数不超过窗口） |

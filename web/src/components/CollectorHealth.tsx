@@ -13,7 +13,7 @@ const states: Record<string, { label: MsgKey; color?: string }> = {
 }
 const names: Record<string, MsgKey> = {
   process: 'collectorProcess', files: 'collectorFiles', network: 'collectorNetwork', dns: 'collectorDNS',
-  powershell: 'collectorPowerShell', auth: 'collectorAuth', inventory: 'collectorInventory', 'local-accounts': 'collectorLocalAccounts', persist: 'collectorPersist', kmod: 'collectorKmod', software: 'collectorSoftware',
+  powershell: 'collectorPowerShell', auth: 'collectorAuth', inventory: 'collectorInventory', 'local-accounts': 'collectorLocalAccounts', persist: 'collectorPersist', kmod: 'collectorKmod', software: 'collectorSoftware', 'ssh-keys': 'collectorSshKeys',
 }
 const size = (n: number) => `${(n / 1048576).toFixed(2)} MiB`
 
@@ -78,6 +78,7 @@ export function SensorHealth({ asset }: { asset: Asset }) {
           { key: 'flows', label: t('sensorFlowRate'), children: health.flowRate.toLocaleString() },
           { key: 'kernel', label: t('sensorKernelDrops'), children: <Typography.Text type={health.kernelDrops ? 'danger' : undefined}>{health.kernelDrops.toLocaleString()}</Typography.Text> },
           { key: 'queue', label: t('sensorQueueDrops'), children: <Typography.Text type={health.queueDrops ? 'danger' : undefined}>{health.queueDrops.toLocaleString()}</Typography.Text> },
+          { key: 'tls', label: t('sensorTlsBudgetExhausted'), children: <Typography.Text type={health.tlsBudgetExhausted ? 'warning' : undefined}>{(health.tlsBudgetExhausted ?? 0).toLocaleString()}</Typography.Text> },
         ]} />
       </div>
       <Typography.Text type="secondary">{t('sensorEvidenceHint')}</Typography.Text>

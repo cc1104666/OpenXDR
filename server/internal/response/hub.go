@@ -23,6 +23,7 @@ import (
 	"openxdr/server/ent"
 	"openxdr/server/ent/asset"
 	entcommand "openxdr/server/ent/command"
+	"openxdr/server/internal/clockskew"
 	"openxdr/server/pb"
 )
 
@@ -51,6 +52,9 @@ type Hub struct {
 	mu          sync.RWMutex
 	conns       map[uuid.UUID]chan *pb.Command // agent_id -> 指令通道
 	routeDetach map[uuid.UUID]func()
+	// attachMu 按 agent 分片串行化同一 agent 的重连与路由注册，避免 NATS 网络 I/O 占用全局 h.mu，
+	// 同时防止旧连接的 Router.Attach 乱序晚于新连接完成并误发 evict 挤掉新连接。
+	attachMu [64]sync.Mutex
 }
 
 func NewHub(db *ent.Client, enabled bool) *Hub {
@@ -77,20 +81,35 @@ func (h *Hub) Online(agentID uuid.UUID) bool {
 	return h.Router.Online(ctx, agentID)
 }
 
-// Attach 认领一个 agent 的指令通道。
+// Attach 认领一个 agent 的指令通道。所有 Router 网络 I/O 均在 h.mu 锁外执行，避免阻塞其它 agent。
 func (h *Hub) Attach(agentID uuid.UUID) chan *pb.Command {
 	ch := make(chan *pb.Command, pendingPerAgent)
+	mu := &h.attachMu[agentID[0]%uint8(len(h.attachMu))]
+	mu.Lock()
+	defer mu.Unlock()
+
 	h.mu.Lock()
+	if h.conns == nil {
+		h.conns = map[uuid.UUID]chan *pb.Command{}
+	}
+	if h.routeDetach == nil {
+		h.routeDetach = map[uuid.UUID]func(){}
+	}
 	// 同一 agent 重连时挤掉旧连接，避免指令发给已经断开的那条
 	if old, ok := h.conns[agentID]; ok {
 		close(old)
 	}
-	if detach := h.routeDetach[agentID]; detach != nil {
-		detach()
-	}
+	oldDetach := h.routeDetach[agentID]
+	delete(h.routeDetach, agentID)
 	h.conns[agentID] = ch
-	if h.Router != nil {
-		h.routeDetach[agentID] = h.Router.Attach(agentID, func(cmd *pb.Command) error {
+	router := h.Router
+	h.mu.Unlock()
+
+	if oldDetach != nil {
+		oldDetach()
+	}
+	if router != nil {
+		newDetach := router.Attach(agentID, func(cmd *pb.Command) error {
 			if cmd == nil {
 				h.evict(agentID, ch)
 				return nil
@@ -98,8 +117,16 @@ func (h *Hub) Attach(agentID uuid.UUID) chan *pb.Command {
 			_, err := h.enqueue(agentID, ch, cmd)
 			return err
 		})
+		h.mu.Lock()
+		if h.conns[agentID] == ch {
+			h.routeDetach[agentID] = newDetach
+			newDetach = nil
+		}
+		h.mu.Unlock()
+		if newDetach != nil {
+			newDetach()
+		}
 	}
-	h.mu.Unlock()
 	return ch
 }
 
@@ -119,17 +146,19 @@ func (h *Hub) evict(agentID uuid.UUID, ch chan *pb.Command) {
 	}
 }
 
-// Detach 连接结束时摘除通道，只摘自己那条。
+// Detach 连接结束时摘除通道，只摘自己那条；路由退订在 h.mu 锁外执行。
 func (h *Hub) Detach(agentID uuid.UUID, ch chan *pb.Command) {
 	h.mu.Lock()
+	var detach func()
 	if cur, ok := h.conns[agentID]; ok && cur == ch {
 		delete(h.conns, agentID)
-		if detach := h.routeDetach[agentID]; detach != nil {
-			detach()
-			delete(h.routeDetach, agentID)
-		}
+		detach = h.routeDetach[agentID]
+		delete(h.routeDetach, agentID)
 	}
 	h.mu.Unlock()
+	if detach != nil {
+		detach()
+	}
 }
 
 // Issue 下发一条非 exec 指令。exec 必须经 commandgate 的来源、组权限、名单与
@@ -141,7 +170,8 @@ func (h *Hub) Issue(ctx context.Context, req Request) (*ent.Command, error) {
 	return h.issue(ctx, req)
 }
 
-// IssueExec 仅供 commandgate.Gate.Issue 调用：它已完成判权并写入 IssuedBy。
+// IssueExec 供 commandgate.Gate.Issue 调用（它已完成判权并写入 IssuedBy）；
+// 另一个调用方是夜间维护（internal/maintenance），只下发写死在代码里的固定命令，没有外部输入。
 func (h *Hub) IssueExec(ctx context.Context, req Request) (*ent.Command, error) {
 	if req.Kind != "exec" {
 		return nil, errors.New("IssueExec 只处理 exec")
@@ -171,15 +201,24 @@ func (h *Hub) issue(ctx context.Context, req Request) (*ent.Command, error) {
 			return nil, err
 		}
 	}
-
-	cmdID := req.CommandID
-	if req.automatic {
-		if req.Kind != "isolate_host" || req.IncidentID == nil || *req.IncidentID == uuid.Nil {
-			return nil, fmt.Errorf("自动响应必须绑定事件与隔离动作")
+	if req.Kind == "block_execution" || req.Kind == "unblock_execution" {
+		os := ""
+		if a.Os != nil {
+			os = *a.Os
 		}
-		cmdID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("openxdr:auto-isolate|"+req.IncidentID.String()+"|"+a.ID.String()))
+		req.Target, err = validateExecutionTarget(os, req.Kind, req.Target)
+		if err != nil {
+			return nil, err
+		}
 	}
+
+	createdAt, err := clockskew.DBNow(ctx, h.DB)
+	if err != nil {
+		return nil, err
+	}
+	cmdID := req.CommandID
 	create := h.DB.Command.Create().
+		SetCreatedAt(createdAt).
 		SetKind(req.Kind).
 		SetAssetID(a.ID).
 		SetIssuedBy(req.IssuedBy).
@@ -248,19 +287,17 @@ func (h *Hub) enqueue(agentID uuid.UUID, expected chan *pb.Command, cmd *pb.Comm
 }
 
 type Request struct {
-	// 仅 Auto 可设置；不接受 HTTP/模型提供的幂等身份。
-	automatic bool
-	// CommandID 内部调用方（如 containment）预留的确定性指令 ID；非零时以该 ID 幂等建单，
-	// 若库里已有同 ID 且完整动作身份一致的指令则直接返回已有记录，绝不重复签名或重复投递。
-	CommandID       uuid.UUID `json:"-"`
-	AssetID         uuid.UUID
 	CheckGroup      bool
 	ExpectedGroupID *uuid.UUID
-	Kind            string
-	IncidentID      *uuid.UUID
-	ProcessGUID     *uuid.UUID
-	PID             uint32
-	IssuedBy        string
+	// CommandID 内部调用方（如 containment）预留的确定性指令 ID；非零时以该 ID 幂等建单，
+	// 若库里已有同 ID 且完整动作身份一致的指令则直接返回已有记录，绝不重复签名或重复投递。
+	CommandID   uuid.UUID `json:"-"`
+	AssetID     uuid.UUID
+	Kind        string
+	IncidentID  *uuid.UUID
+	ProcessGUID *uuid.UUID
+	PID         uint32
+	IssuedBy    string
 	// 隔离时必须放行的地址，务必包含 server 自身，否则解除隔离的指令再也送不进去
 	AllowEndpoints []string
 	// exec 用：命令行与超时（0 交给 agent 默认值）
@@ -291,9 +328,6 @@ func (r Request) toProto(id uuid.UUID) *pb.Command {
 func sameCommandIntent(prior *ent.Command, assetID uuid.UUID, req Request) bool {
 	if prior == nil || prior.Kind != req.Kind || prior.AssetID != assetID || prior.IssuedBy != req.IssuedBy {
 		return false
-	}
-	if req.automatic {
-		return prior.IncidentID != nil && req.IncidentID != nil && *prior.IncidentID == *req.IncidentID
 	}
 	if prior.Pid != req.PID || prior.TimeoutMs != req.TimeoutMS {
 		return false
@@ -340,6 +374,9 @@ var Kinds = map[string]pb.CommandKind{
 
 	"isolate_container":   pb.CommandKind_ISOLATE_CONTAINER,
 	"unisolate_container": pb.CommandKind_UNISOLATE_CONTAINER,
+
+	"block_execution":   pb.CommandKind_BLOCK_EXECUTION,
+	"unblock_execution": pb.CommandKind_UNBLOCK_EXECUTION,
 }
 
 func kindToProto(kind string) pb.CommandKind {
@@ -374,7 +411,11 @@ func (h *Hub) mark(ctx context.Context, cmd *ent.Command, status string) (*ent.C
 func (h *Hub) finish(ctx context.Context, id uuid.UUID, status, detail string) (*ent.Command, error) {
 	update := h.DB.Command.Update().Where(entcommand.IDEQ(id), entcommand.StatusEQ("pending")).SetStatus(status).SetDetail(detail)
 	if status != "unknown" {
-		update.SetCompletedAt(time.Now())
+		completedAt, err := clockskew.DBNow(ctx, h.DB)
+		if err != nil {
+			return nil, err
+		}
+		update.SetCompletedAt(completedAt)
 	}
 	if _, err := update.Save(ctx); err != nil {
 		return nil, err
@@ -415,7 +456,12 @@ func (h *Hub) settle(ctx context.Context, id, status, detail string) {
 	}
 	upd := h.DB.Command.Update().Where(entcommand.IDEQ(uid), entcommand.StatusIn("pending", "sent")).SetStatus(status).SetDetail(detail)
 	if status != "unknown" {
-		upd.SetCompletedAt(time.Now())
+		completedAt, err := clockskew.DBNow(ctx, h.DB)
+		if err != nil {
+			slog.Warn("读取指令完成数据库时间失败", "command", uid, "err", err)
+			return
+		}
+		upd.SetCompletedAt(completedAt)
 	}
 	if err := upd.Exec(ctx); err != nil {
 		slog.Warn("回写未送达指令失败", "command", uid, "err", err)
@@ -468,7 +514,11 @@ func (h *Hub) Complete(ctx context.Context, agentID uuid.UUID, res *pb.CommandRe
 	// 并发/重复回执只能完成非终态；终态保持首次记录。
 	upd := h.DB.Command.Update().Where(entcommand.IDEQ(id), scope, entcommand.StatusIn("pending", "sent", "unknown")).SetStatus(status).SetDetail(storable(res.Detail))
 	if status != "unknown" {
-		upd.SetCompletedAt(time.Now())
+		completedAt, err := clockskew.DBNow(ctx, h.DB)
+		if err != nil {
+			return fmt.Errorf("读取指令回执数据库时间失败: %w", err)
+		}
+		upd.SetCompletedAt(completedAt)
 	}
 	if cmd.Kind == "exec" && status != "unknown" {
 		upd.SetExitCode(res.ExitCode).SetStdout(storable(res.Stdout)).SetStderr(storable(res.Stderr)).SetTruncated(res.Truncated)

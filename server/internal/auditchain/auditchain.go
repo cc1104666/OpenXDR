@@ -144,9 +144,8 @@ func (e entry) seal(key []byte, prev string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// Verify 按编号走一遍已封存的审计：编号连续、seal 对得上。返回第一处断开的编号与原因，完好返回 0。
-// 链必须从编号 1 开始，其前驱 seal 为空；未保存可信检查点时不能跳过链头。
-// 删尾或删空仍需独立的外部检查点/监控历史，不能仅靠库内现存记录发现。
+// Verify 按编号走一遍已封存的审计：编号从 1 起连续、每条 seal（含第 1 条）都对得上。
+// 返回第一处断开的编号与原因，完好返回 0。
 func Verify(ctx context.Context, db *sql.DB, key []byte) (int64, string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT seq, seal, id, ts, username, action, COALESCE(target,''), COALESCE(detail,''), remote_addr
 FROM audit_logs WHERE seq IS NOT NULL ORDER BY seq`)

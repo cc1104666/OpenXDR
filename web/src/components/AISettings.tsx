@@ -1,10 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, App, Button, Card, Form, Input, InputNumber, Select, Skeleton, Space, Switch, Tag, Typography } from 'antd'
-import { useState } from 'react'
+import { useState, type RefObject } from 'react'
 import { fetchAIModels, fetchAISettings, saveAISettings, testAISettings, type AISettings, type AISettingsPatch, type AIProviderPatch } from '../api'
 import { useI18n } from '../i18n'
 import { LoadError } from './LoadError'
-import { errText } from './format'
+import { errText, uuid4 } from './format'
 
 // 每项旁边标明来自控制台还是环境变量；控制台改过的可以一键回到环境变量
 function Source({ field, view, onReset }: { field: string; view: AISettings; onReset: (f: string) => void }) {
@@ -74,12 +74,14 @@ function diff(v: Record<string, unknown>, view: AISettings, keys: (keyof AISetti
   return p as AISettingsPatch
 }
 
-export function AIModelSettings() {
+// submitRef：引导页用它在「下一步」时保存；表单没动过直接放行，校验或保存失败返回 false
+export function AIModelSettings({ submitRef }: { submitRef?: RefObject<(() => Promise<boolean>) | null> }) {
   const { t } = useI18n()
   const { message } = App.useApp()
   const [models, setModels] = useState<string[]>([])
   const [discovering, setDiscovering] = useState(false)
   const [providerModels, setProviderModels] = useState<Record<string, string[]>>({})
+  const [clearedProviders, setClearedProviders] = useState<Record<string, boolean>>({})
   const [form] = Form.useForm()
   const { query, busy, save, reset, test } = useAISettings()
   if (query.isError) return <LoadError error={query.error} onRetry={() => query.refetch()} />
@@ -90,16 +92,27 @@ export function AIModelSettings() {
     providers: (form.getFieldValue('providers') || []).map((p: AIProviderPatch) => ({
       id: p.id, name: p.name, baseUrl: p.baseUrl, model: p.model || '', piModel: p.piModel || '',
       fallbackModels: p.fallbackModels || '', enabled: p.enabled ?? false,
-      ...(p.apiKey !== undefined ? { apiKey: p.apiKey } : {}),
+      ...(p.apiKey ? { apiKey: p.apiKey } : clearedProviders[p.id] ? { apiKey: '' } : {}),
     })),
   })
+  const commit = async () => {
+    if (!(await save(patch()))) return false
+    setClearedProviders({})
+    form.setFieldsValue({ apiKey: '', providers: (form.getFieldValue('providers') || []).map((p: AIProviderPatch) => ({ ...p, apiKey: undefined })) })
+    return true
+  }
+  if (submitRef) submitRef.current = async () => {
+    if (!form.isFieldsTouched()) return true
+    try { await form.validateFields() } catch { return false }
+    return commit()
+  }
 
   return (
     <Card title={t('settingsAI')}>
       <Typography.Paragraph type="secondary">{t('settingsAIHint')}</Typography.Paragraph>
       {!view.canSaveSecrets && <Alert type="info" showIcon style={{ marginBottom: 16 }} title={t('noVaultHint')} />}
       <Form form={form} layout="vertical" style={{ maxWidth: 640 }} disabled={busy} initialValues={view} key={JSON.stringify(view)}
-        onFinish={async () => { if (await save(patch())) form.setFieldsValue({ apiKey: '', providers: (form.getFieldValue('providers') || []).map((p: AIProviderPatch) => ({ ...p, apiKey: undefined })) }) }}>
+        onFinish={commit}>
         <Form.Item name="baseUrl" label={<Space>{t('aiBaseUrl')}<Source field="baseUrl" view={view} onReset={reset} /></Space>} extra={t('aiBaseUrlHint')}
           rules={[{ required: true, pattern: /^https?:\/\/\S+$/, message: t('aiBaseUrlHint') }]}>
           <Input style={{ maxWidth: 520 }} placeholder="https://…/v1" />
@@ -146,8 +159,9 @@ export function AIModelSettings() {
                 <Form.Item label={t('aiApiKey')} extra={t('aiProviderKeyHint')}>
                   <Space.Compact style={{ width: '100%' }}>
                     <Form.Item name={[name, 'apiKey']} noStyle><Input.Password autoComplete="new-password" disabled={!view.canSaveSecrets}
-                      placeholder={saved?.apiKeySet ? t('secretKeep', { hint: saved.apiKeyHint ? `····${saved.apiKeyHint}` : '' }) : t('secretEmpty')} /></Form.Item>
-                    {saved?.apiKeySet && <Button onClick={() => form.setFieldValue(['providers', name, 'apiKey'], '')}>{t('secretClear')}</Button>}
+                      onChange={e => { if (e.target.value && clearedProviders[id]) setClearedProviders(old => ({ ...old, [id]: false })) }}
+                      placeholder={saved?.apiKeySet && !clearedProviders[id] ? t('secretKeep', { hint: saved.apiKeyHint ? `····${saved.apiKeyHint}` : '' }) : t('secretEmpty')} /></Form.Item>
+                    {saved?.apiKeySet && <Button disabled={!view.canSaveSecrets} onClick={() => { setClearedProviders(old => ({ ...old, [id]: true })); form.setFieldValue(['providers', name, 'apiKey'], '') }}>{t('secretClear')}</Button>}
                   </Space.Compact>
                 </Form.Item>
                 <Button loading={discovering} style={{ marginBottom: 16 }} onClick={async () => {
@@ -166,7 +180,7 @@ export function AIModelSettings() {
                 </Form.Item>
               </Card>
             })}
-            <Button disabled={fields.length >= 4} style={{ marginBottom: 16 }} onClick={() => add({ id: crypto.randomUUID(), name: '', baseUrl: '', model: '', piModel: '', fallbackModels: '', enabled: false })}>{t('aiAddProvider')}</Button>
+            <Button disabled={fields.length >= 4} style={{ marginBottom: 16 }} onClick={() => add({ id: uuid4(), name: '', baseUrl: '', model: '', piModel: '', fallbackModels: '', enabled: false })}>{t('aiAddProvider')}</Button>
           </>}
         </Form.List>
         <Button type="primary" htmlType="submit" loading={busy}>{t('save')}</Button>
@@ -182,19 +196,21 @@ export function IntelLookupSettings() {
   if (query.isError) return <LoadError error={query.error} onRetry={() => query.refetch()} />
   if (!query.data) return <Card><Skeleton active /></Card>
   const view = query.data
-  const patch = () => diff(form.getFieldsValue(), view, ['ptr', 'vtAlertMin'], ['vtKey', 'abuseCHKey'])
+  const patch = () => diff(form.getFieldsValue(), view, ['ptr', 'vtAlertMin'], ['vtKey', 'abuseCHKey', 'threatBookKey'])
 
   return (
     <Card title={t('settingsIntelLookup')}>
       <Typography.Paragraph type="secondary">{t('settingsIntelLookupHint')}</Typography.Paragraph>
       {!view.canSaveSecrets && <Alert type="info" showIcon style={{ marginBottom: 16 }} title={t('noVaultHint')} />}
       <Form form={form} layout="vertical" style={{ maxWidth: 640 }} disabled={busy} initialValues={view} key={JSON.stringify(view)}
-        onFinish={async () => { if (await save(patch())) form.setFieldsValue({ vtKey: '', abuseCHKey: '' }) }}>
+        onFinish={async () => { if (await save(patch())) form.setFieldsValue({ vtKey: '', abuseCHKey: '', threatBookKey: '' }) }}>
         <Form.Item name="ptr" valuePropName="checked" label={<Space>{t('ptrLabel')}<Source field="ptr" view={view} onReset={reset} /></Space>} extra={t('ptrHint')}>
           <Switch />
         </Form.Item>
         <SecretField name="vtKey" label={t('vtKeyLabel')} set={view.vtKeySet} hint={view.vtKeyHint} view={view} onReset={reset}
           onClear={() => save({ vtKey: '' }, t('secretCleared'))} extra={t('vtKeyHint')} />
+        <SecretField name="threatBookKey" label={t('threatBookKeyLabel')} set={view.threatBookKeySet} hint={view.threatBookKeyHint} view={view} onReset={reset}
+          onClear={() => save({ threatBookKey: '' }, t('secretCleared'))} extra={t('threatBookKeyHint')} />
         <SecretField name="abuseCHKey" label={t('abuseCHKeyLabel')} set={view.abuseCHKeySet} hint={view.abuseCHKeyHint} view={view} onReset={reset}
           onClear={() => save({ abuseCHKey: '' }, t('secretCleared'))} extra={t('abuseCHKeyHint')} />
         <Form.Item name="vtAlertMin" label={<Space>{t('vtAlertMinLabel')}<Source field="vtAlertMin" view={view} onReset={reset} /></Space>} extra={t('vtAlertMinHint')}>

@@ -32,6 +32,7 @@ type SensorRegisterRequest struct {
 	Version       string                 `protobuf:"bytes,3,opt,name=version,proto3" json:"version,omitempty"`
 	Arch          string                 `protobuf:"bytes,4,opt,name=arch,proto3" json:"arch,omitempty"`                                     // Rust std::env::consts::ARCH，如 x86_64
 	BinarySha256  string                 `protobuf:"bytes,5,opt,name=binary_sha256,json=binarySha256,proto3" json:"binary_sha256,omitempty"` // 当前运行的二进制哈希，空表示不支持自动升级
+	Os            string                 `protobuf:"bytes,6,opt,name=os,proto3" json:"os,omitempty"`                                         // Rust std::env::consts::OS，如 linux / windows；老版本探针不带，按 linux
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -101,13 +102,22 @@ func (x *SensorRegisterRequest) GetBinarySha256() string {
 	return ""
 }
 
+func (x *SensorRegisterRequest) GetOs() string {
+	if x != nil {
+		return x.Os
+	}
+	return ""
+}
+
 type SensorRegisterResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// 分发目录里的版本与探针当前二进制不同时给出，探针下载、校验、自检后替换重启
 	UpgradeSha256   string `protobuf:"bytes,1,opt,name=upgrade_sha256,json=upgradeSha256,proto3" json:"upgrade_sha256,omitempty"`
 	UpgradePlatform string `protobuf:"bytes,2,opt,name=upgrade_platform,json=upgradePlatform,proto3" json:"upgrade_platform,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// 发布私钥对（域前缀 + 平台 + 安装包哈希）的 Ed25519 签名（64 字节）；未签名则为空
+	UpgradeSignature []byte `protobuf:"bytes,3,opt,name=upgrade_signature,json=upgradeSignature,proto3" json:"upgrade_signature,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SensorRegisterResponse) Reset() {
@@ -152,6 +162,13 @@ func (x *SensorRegisterResponse) GetUpgradePlatform() string {
 		return x.UpgradePlatform
 	}
 	return ""
+}
+
+func (x *SensorRegisterResponse) GetUpgradeSignature() []byte {
+	if x != nil {
+		return x.UpgradeSignature
+	}
+	return nil
 }
 
 type SensorHealthRequest struct {
@@ -717,16 +734,18 @@ var File_sensor_proto protoreflect.FileDescriptor
 
 const file_sensor_proto_rawDesc = "" +
 	"\n" +
-	"\fsensor.proto\x12\x11openxdr.sensor.v1\"\xa1\x01\n" +
+	"\fsensor.proto\x12\x11openxdr.sensor.v1\"\xb1\x01\n" +
 	"\x15SensorRegisterRequest\x12\x1a\n" +
 	"\bhostname\x18\x01 \x01(\tR\bhostname\x12\x19\n" +
 	"\bip_addrs\x18\x02 \x03(\tR\aipAddrs\x12\x18\n" +
 	"\aversion\x18\x03 \x01(\tR\aversion\x12\x12\n" +
 	"\x04arch\x18\x04 \x01(\tR\x04arch\x12#\n" +
-	"\rbinary_sha256\x18\x05 \x01(\tR\fbinarySha256\"j\n" +
+	"\rbinary_sha256\x18\x05 \x01(\tR\fbinarySha256\x12\x0e\n" +
+	"\x02os\x18\x06 \x01(\tR\x02os\"\x97\x01\n" +
 	"\x16SensorRegisterResponse\x12%\n" +
 	"\x0eupgrade_sha256\x18\x01 \x01(\tR\rupgradeSha256\x12)\n" +
-	"\x10upgrade_platform\x18\x02 \x01(\tR\x0fupgradePlatform\"R\n" +
+	"\x10upgrade_platform\x18\x02 \x01(\tR\x0fupgradePlatform\x12+\n" +
+	"\x11upgrade_signature\x18\x03 \x01(\fR\x10upgradeSignature\"R\n" +
 	"\x13SensorHealthRequest\x12\x1a\n" +
 	"\bhostname\x18\x01 \x01(\tR\bhostname\x12\x1f\n" +
 	"\vhealth_json\x18\x02 \x01(\tR\n" +

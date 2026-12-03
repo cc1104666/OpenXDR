@@ -44,8 +44,6 @@ type Containment struct {
 	Role containment.Role `json:"role,omitempty"`
 	// State holds the value of the "state" field.
 	State containment.State `json:"state,omitempty"`
-	// ApprovedAt holds the value of the "approved_at" field.
-	ApprovedAt *time.Time `json:"approved_at,omitempty"`
 	// Reason holds the value of the "reason" field.
 	Reason string `json:"reason,omitempty"`
 	// CommandID holds the value of the "command_id" field.
@@ -58,6 +56,10 @@ type Containment struct {
 	EndedAt *time.Time `json:"ended_at,omitempty"`
 	// LiftedBy holds the value of the "lifted_by" field.
 	LiftedBy *string `json:"lifted_by,omitempty"`
+	// DecidedBy holds the value of the "decided_by" field.
+	DecidedBy *string `json:"decided_by,omitempty"`
+	// ApprovedAt holds the value of the "approved_at" field.
+	ApprovedAt *time.Time `json:"approved_at,omitempty"`
 	// Reviews holds the value of the "reviews" field.
 	Reviews      int `json:"reviews,omitempty"`
 	selectValues sql.SelectValues
@@ -72,9 +74,9 @@ func (*Containment) scanValues(columns []string) ([]any, error) {
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
 		case containment.FieldPid, containment.FieldReviews:
 			values[i] = new(sql.NullInt64)
-		case containment.FieldKind, containment.FieldTarget, containment.FieldKey, containment.FieldSignal, containment.FieldRole, containment.FieldState, containment.FieldReason, containment.FieldLiftedBy:
+		case containment.FieldKind, containment.FieldTarget, containment.FieldKey, containment.FieldSignal, containment.FieldRole, containment.FieldState, containment.FieldReason, containment.FieldLiftedBy, containment.FieldDecidedBy:
 			values[i] = new(sql.NullString)
-		case containment.FieldCreatedAt, containment.FieldApprovedAt, containment.FieldExpiresAt, containment.FieldEndedAt:
+		case containment.FieldCreatedAt, containment.FieldExpiresAt, containment.FieldEndedAt, containment.FieldApprovedAt:
 			values[i] = new(sql.NullTime)
 		case containment.FieldID, containment.FieldAssetID, containment.FieldAlertID:
 			values[i] = new(uuid.UUID)
@@ -180,13 +182,6 @@ func (_m *Containment) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.State = containment.State(value.String)
 			}
-		case containment.FieldApprovedAt:
-			if value, ok := values[i].(*sql.NullTime); !ok {
-				return fmt.Errorf("unexpected type %T for field approved_at", values[i])
-			} else if value.Valid {
-				_m.ApprovedAt = new(time.Time)
-				*_m.ApprovedAt = value.Time
-			}
 		case containment.FieldReason:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field reason", values[i])
@@ -227,6 +222,20 @@ func (_m *Containment) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.LiftedBy = new(string)
 				*_m.LiftedBy = value.String
+			}
+		case containment.FieldDecidedBy:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field decided_by", values[i])
+			} else if value.Valid {
+				_m.DecidedBy = new(string)
+				*_m.DecidedBy = value.String
+			}
+		case containment.FieldApprovedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field approved_at", values[i])
+			} else if value.Valid {
+				_m.ApprovedAt = new(time.Time)
+				*_m.ApprovedAt = value.Time
 			}
 		case containment.FieldReviews:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -315,11 +324,6 @@ func (_m *Containment) String() string {
 	builder.WriteString("state=")
 	builder.WriteString(fmt.Sprintf("%v", _m.State))
 	builder.WriteString(", ")
-	if v := _m.ApprovedAt; v != nil {
-		builder.WriteString("approved_at=")
-		builder.WriteString(v.Format(time.ANSIC))
-	}
-	builder.WriteString(", ")
 	builder.WriteString("reason=")
 	builder.WriteString(_m.Reason)
 	builder.WriteString(", ")
@@ -346,6 +350,16 @@ func (_m *Containment) String() string {
 	if v := _m.LiftedBy; v != nil {
 		builder.WriteString("lifted_by=")
 		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.DecidedBy; v != nil {
+		builder.WriteString("decided_by=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.ApprovedAt; v != nil {
+		builder.WriteString("approved_at=")
+		builder.WriteString(v.Format(time.ANSIC))
 	}
 	builder.WriteString(", ")
 	builder.WriteString("reviews=")

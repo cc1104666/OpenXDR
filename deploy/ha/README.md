@@ -1,16 +1,17 @@
 # 跨宿主机高可用部署
 
-该部署面向两个 PVE 故障域：`node1=10.1.1.198`、`node2=10.1.1.197`，入口 VIP
-为 `10.1.1.199`。独立 witness 运行 etcd DCS 和第三个 JetStream 节点，只通过
+该部署面向两个 PVE 故障域：`node1=10.0.0.198`、`node2=10.0.0.197`，入口 VIP
+为 `10.0.0.199`（按实际网段替换）。独立 witness 运行 etcd DCS 和第三个 JetStream 节点，只通过
 mTLS 接受连接。任一 PVE 整机失联后，剩余 PostgreSQL 副本可晋升，JetStream
 仍保有 2/3 quorum，VIP 漂移到存活节点。
 
 组件边界：
 
 - Patroni 管理两个 PostgreSQL 16 数据节点，同步复制降低自动切换的数据损失窗口；
-- 每个应用节点的 HAProxy 在 `127.0.0.1:15432` 只转发 Patroni primary；
+- 每个应用节点的 HAProxy 在 `127.0.0.1:15432` 只转发 Patroni primary，节点不再是主库时立即断开经它的旧连接
+  （`on-marked-down shutdown-sessions`，不要去掉）；server 自己也会拒绝连到只读实例；
 - 三节点 NATS JetStream 使用 mTLS route，应用仅访问本机 `127.0.0.1:4222`；
-- Keepalived 以 `/readyz` 为依据持有 `10.1.1.199`；
+- Keepalived 以 `/readyz` 为依据持有 `10.0.0.199`；
 - 两个 Prometheus 各自抓取两端 OpenXDR、Patroni 和本机 NATS exporter。
 
 ## 初始化
@@ -98,7 +99,7 @@ Witness 使用 [witness-compose.yml](witness-compose.yml) 和渲染后的
 用 [`release.sh`](release.sh) 从当前提交滚动发布：
 
 ```bash
-SSH="ssh -F <ssh 配置>" GOPROXY=https://goproxy.cn,direct deploy/ha/release.sh <节点1> <节点2>
+VIP=<虚拟 IP> SSH="ssh -F <ssh 配置>" GOPROXY=https://goproxy.cn,direct deploy/ha/release.sh <节点1> <节点2>
 ```
 
 脚本在本地构建 server / web 镜像（标签为提交短哈希），连同 `rules/`、`tasks/` 推到节点，
@@ -133,7 +134,7 @@ Patroni 探测使用 `HEAD /primary`，保留主库 200、从库 503 判定，�
 
 1. `docker exec openxdr-ha-patroni-1 patronictl list` 必须是一主一同步副本；
 2. JetStream stream 必须 `replicas=3` 且三个 peer current；
-3. `curl http://10.1.1.199:8080/readyz` 与实际 agent 上报均成功；
+3. `curl http://10.0.0.199:8080/readyz` 与实际 agent 上报均成功；
 4. 依次停止 node1、node2（一次只停一个），确认 VIP 漂移、PostgreSQL 晋升、事件持续增长；
 5. 恢复节点后确认 Patroni 自动追平、JetStream replica current、Prometheus targets 全绿。
 
@@ -208,3 +209,13 @@ Agent 在满批、原有 2 秒定时刷新或上报流结束时发布；只有�
 降级过程可能已重启原主库并应用参数，必须查询实际值和 `pending_restart`，避免重复重启。
 若需回退，本次旧值是 `128MB`，通过同样的 DCS 与逐节点生效流程恢复，不能只改本地配置文件。
 切换后同步更新运维查询使用的主库地址，确认队列恢复、复制状态和真实业务；不要把就绪检查当完整业务验收。
+
+### 生产数据库连接数与同步提交记录
+
+2026-11-11 11:09 生产主库连接一度打满 100（`SQLSTATE 53300`），持续约 1 分钟：主库约 28 秒写出 550MB WAL，
+同步备库 node2（4 核 7G、与其他虚机共用 PVE NVMe，平时 IO 压力 15–30%）刷盘跟不上，`synchronous_commit=on`
+下所有提交都在等备库，服务端连接池不设上限，等待的请求越开越多。同日通过 Patroni DCS 改为
+`max_connections=300`、`synchronous_commit=remote_write`（备库写入系统缓存即确认，不再等刷盘；
+只有两台同时宕机才可能丢最后几秒）。`max_connections` 需重启：先重启备库确认 `/replica` 健康，
+再重启主库（约 4 秒，期间队列与关联批次报错后自动重试）。服务端连接池不设上限是有意的：
+30 个集群任务的租约各自长期占一条连接，上限设紧会饿死租约。回退旧值为 `100` / `on`。

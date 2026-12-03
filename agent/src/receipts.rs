@@ -16,12 +16,39 @@ use std::{
 
 const MAX_RECORDS: usize = 256;
 const MAX_BYTES: usize = 1024 * 1024;
+/// 防重放记录上限与文件名：保留已见过的 command_id，关闭回执 ACK 删除后到信封过期前的重放窗口。
+/// 条目只在表满时淘汰信封过期时间最早的那条，从不按本机墙钟清理：时钟先往前跳过保留期再回拨，
+/// 按时钟清掉的条目在回拨后又处在有效期内，重放窗口就重新打开了
+const MAX_SEEN: usize = 4096;
+const SEEN_FILE: &str = "seen";
+const SEEN_PENDING: &str = "seen.pending";
 const INTERRUPTED: &str = "执行被 agent 停止或重启打断，结果未知；未重执行，请核实主机状态";
 
 pub struct Receipts {
     dir: PathBuf,
     records: BTreeMap<String, pb::CommandResult>,
     ready: BTreeSet<String>,
+    seen: BTreeMap<String, i64>,
+}
+
+fn load_seen(path: &Path) -> Option<BTreeMap<String, i64>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES as u64 + 33)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() <= 32
+        || bytes.len() > MAX_BYTES + 32
+        || Sha256::digest(&bytes[32..])[..] != bytes[..32]
+    {
+        return None;
+    }
+    let map: BTreeMap<String, i64> = serde_json::from_slice(&bytes[32..]).ok()?;
+    if map.len() > MAX_SEEN || !map.iter().all(|(k, &v)| valid_id(k) && v > 0) {
+        return None;
+    }
+    Some(map)
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -81,6 +108,7 @@ impl Receipts {
             dir: dir.into(),
             records: BTreeMap::new(),
             ready: BTreeSet::new(),
+            seen: BTreeMap::new(),
         };
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -89,8 +117,15 @@ impl Receipts {
                 continue;
             }
             reject_symlink(&entry.path())?;
-            if name == "pending" {
+            if name == "pending" || name == SEEN_PENDING {
                 fs::remove_file(entry.path())?;
+                continue;
+            }
+            if name == SEEN_FILE {
+                match load_seen(&entry.path()) {
+                    Some(map) => store.seen = map,
+                    None => quarantine(dir, &entry.path())?,
+                }
                 continue;
             }
             // 读不通的回执移进隔离区等人核实，不能让整台 agent 起不来
@@ -112,6 +147,47 @@ impl Receipts {
         }
         sync_dir(dir)?;
         Ok(store)
+    }
+
+    fn save_seen(&self, seen: &BTreeMap<String, i64>) -> io::Result<()> {
+        let bytes = serde_json::to_vec(seen).map_err(|_| invalid("防重放表序列化失败"))?;
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid("防重放表超过容量上限"));
+        }
+        let pending = self.dir.join(SEEN_PENDING);
+        reject_symlink(&pending)?;
+        if pending.exists() {
+            fs::remove_file(&pending)?;
+        }
+        let mut file = private_file(&pending, true)?;
+        file.write_all(&Sha256::digest(&bytes))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&pending, &self.dir.join(SEEN_FILE))?;
+        sync_dir(&self.dir)
+    }
+
+    /// 记下见过的指令。表满时淘汰信封过期时间最早的一条（它最先失去重放价值）。
+    /// 先写盘再改内存：写失败时内存与磁盘都还是原样
+    fn record_seen(&mut self, command: &str, expires_unix: i64) -> io::Result<()> {
+        if expires_unix <= 0 {
+            return Ok(());
+        }
+        let mut seen = self.seen.clone();
+        if seen.len() >= MAX_SEEN
+            && !seen.contains_key(command)
+            && let Some(oldest) = seen
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+        {
+            seen.remove(&oldest);
+        }
+        seen.insert(command.into(), expires_unix);
+        self.save_seen(&seen)?;
+        self.seen = seen;
+        Ok(())
     }
 
     fn save(&mut self, result: pb::CommandResult) -> io::Result<()> {
@@ -140,22 +216,38 @@ impl Receipts {
         Ok(())
     }
 
-    pub fn reserve(&mut self, agent: &str, command: &str) -> io::Result<bool> {
+    pub fn reserve(&mut self, agent: &str, command: &str, expires_unix: i64) -> io::Result<bool> {
         if !valid_id(agent) || !valid_id(command) {
             return Err(invalid("指令身份无效"));
         }
-        if self.records.contains_key(command) {
+        if self.records.contains_key(command) || self.seen.contains_key(command) {
             return Ok(false);
         }
         if self.records.len() >= MAX_RECORDS {
             return Err(invalid("回执缓存已满，拒绝执行新指令"));
         }
-        self.save(pb::CommandResult {
-            agent_id: agent.into(),
-            command_id: command.into(),
-            detail: "执行尚无持久结果，禁止自动重执行".into(),
-            ..Default::default()
-        })?;
+        // 占位与防重放记录（回执随后被 ACK 删除，过期前仍拒绝重放）都落盘才算预留成功。
+        // 任一步失败就撤掉占位：指令没执行，不能留下一条重启后报「执行被打断」、同 ID 再也不执行的记录
+        let reserved = self
+            .save(pb::CommandResult {
+                agent_id: agent.into(),
+                command_id: command.into(),
+                detail: "执行尚无持久结果，禁止自动重执行".into(),
+                ..Default::default()
+            })
+            .and_then(|()| self.record_seen(command, expires_unix));
+        if let Err(err) = reserved {
+            self.records.remove(command);
+            match fs::remove_file(self.dir.join(command)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    eprintln!("撤销回执占位 {command} 失败: {e}");
+                }
+                _ => {
+                    let _ = sync_dir(&self.dir);
+                }
+            }
+            return Err(err);
+        }
         Ok(true)
     }
 
@@ -235,6 +327,7 @@ impl Receipts {
         fs::remove_file(self.dir.join(command))?;
         self.records.remove(command);
         self.ready.remove(command);
+        // seen 里的防重放记录保留，不随回执删除
         sync_dir(&self.dir)
     }
 }
@@ -312,27 +405,37 @@ pub async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
     #[test]
     fn full_or_unwritable_queue_refuses_reservation_and_corruption_is_preserved() {
         let dir = std::env::temp_dir().join(format!("receipts-fault-{}", uuid::Uuid::new_v4()));
         let mut store = Receipts::open(&dir).unwrap();
         let agent = uuid::Uuid::new_v4().to_string();
         let command = uuid::Uuid::new_v4().to_string();
+        let now = now_unix();
+        let exp = now + 3600;
         fs::create_dir(dir.join("pending")).unwrap();
-        assert!(store.reserve(&agent, &command).is_err());
+        assert!(store.reserve(&agent, &command, exp).is_err());
         assert!(store.records.is_empty());
         fs::remove_dir(dir.join("pending")).unwrap();
-        assert!(store.reserve(&agent, &command).unwrap());
+        assert!(store.reserve(&agent, &command, exp).unwrap());
         for _ in 1..MAX_RECORDS {
             assert!(
                 store
-                    .reserve(&agent, &uuid::Uuid::new_v4().to_string())
+                    .reserve(&agent, &uuid::Uuid::new_v4().to_string(), exp)
                     .unwrap()
             );
         }
         assert!(
             store
-                .reserve(&agent, &uuid::Uuid::new_v4().to_string())
+                .reserve(&agent, &uuid::Uuid::new_v4().to_string(), exp)
                 .is_err()
         );
         drop(store);
@@ -355,9 +458,11 @@ mod tests {
         let agent = uuid::Uuid::new_v4().to_string();
         let command = uuid::Uuid::new_v4().to_string();
         let uncertain = uuid::Uuid::new_v4().to_string();
+        let now = now_unix();
+        let exp = now + 3600;
         let mut store = Receipts::open(&dir).unwrap();
-        assert!(store.reserve(&agent, &uncertain).unwrap());
-        assert!(store.reserve(&agent, &command).unwrap());
+        assert!(store.reserve(&agent, &uncertain, exp).unwrap());
+        assert!(store.reserve(&agent, &command, exp).unwrap());
         store
             .finish(pb::CommandResult {
                 agent_id: agent.clone(),
@@ -370,8 +475,8 @@ mod tests {
         drop(store);
         let mut store = Receipts::open(&dir).unwrap();
         // 已占位的指令不重执行
-        assert!(!store.reserve(&agent, &uncertain).unwrap());
-        assert!(!store.reserve(&agent, &command).unwrap());
+        assert!(!store.reserve(&agent, &uncertain, exp).unwrap());
+        assert!(!store.reserve(&agent, &command, exp).unwrap());
         // 被打断的那条照实报成结果未知，和终态结果一起待上报
         let pending = store.pending(&agent).unwrap();
         assert_eq!(pending.len(), 2);
@@ -398,7 +503,7 @@ mod tests {
 
         // 换了注册身份：旧身份的回执移进隔离区，不再占名额
         let other = uuid::Uuid::new_v4().to_string();
-        assert!(store.reserve(&agent, &other).unwrap());
+        assert!(store.reserve(&agent, &other, exp).unwrap());
         drop(store);
         let mut store = Receipts::open(&dir).unwrap();
         assert!(
@@ -408,6 +513,104 @@ mod tests {
                 .is_empty()
         );
         assert!(store.records.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn acked_command_cannot_be_replayed_before_expiry_even_after_restart() {
+        let dir = std::env::temp_dir().join(format!("receipts-replay-{}", uuid::Uuid::new_v4()));
+        let agent = uuid::Uuid::new_v4().to_string();
+        let command = uuid::Uuid::new_v4().to_string();
+        let now = now_unix();
+        let exp = now + 3600;
+
+        let mut store = Receipts::open(&dir).unwrap();
+        assert!(store.reserve(&agent, &command, exp).unwrap());
+        store
+            .finish(pb::CommandResult {
+                agent_id: agent.clone(),
+                command_id: command.clone(),
+                status: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        store.acknowledge(&agent, &command).unwrap();
+        assert!(store.records.is_empty(), "回执文件 ACK 后应已删除");
+
+        // 回执删了但在 expires_unix 内，仍必须挡住重放
+        assert!(
+            !store.reserve(&agent, &command, exp).unwrap(),
+            "ACK 后到过期前不得重放"
+        );
+        // 进程重启后从磁盘恢复 seen，仍挡住重放
+        drop(store);
+        let mut store = Receipts::open(&dir).unwrap();
+        assert!(
+            !store.reserve(&agent, &command, exp).unwrap(),
+            "重启后到过期前仍不得重放"
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 本机时钟先跳到过期时间之后（这里用一个按墙钟早已过期的 exp 模拟）再回拨：
+    /// 打开、上报、确认、拒收都不按墙钟清理，回拨后同一指令仍被挡住
+    #[test]
+    fn seen_survives_clock_jumps_and_is_bounded_by_capacity() {
+        let dir = std::env::temp_dir().join(format!("receipts-clock-{}", uuid::Uuid::new_v4()));
+        let agent = uuid::Uuid::new_v4().to_string();
+        let command = uuid::Uuid::new_v4().to_string();
+        let exp = 1;
+        let mut store = Receipts::open(&dir).unwrap();
+        assert!(store.reserve(&agent, &command, exp).unwrap());
+        store
+            .finish(pb::CommandResult {
+                agent_id: agent.clone(),
+                command_id: command.clone(),
+                status: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        store.pending(&agent).unwrap();
+        store.acknowledge(&agent, &command).unwrap();
+        drop(store);
+        let mut store = Receipts::open(&dir).unwrap();
+        store.pending(&agent).unwrap();
+        assert!(!store.reserve(&agent, &command, exp).unwrap());
+
+        // 表满只淘汰过期时间最早的一条
+        let later = now_unix() + 3600;
+        for i in 0..MAX_SEEN - 1 {
+            store.seen.insert(format!("filler-{i}"), later);
+        }
+        let fresh = uuid::Uuid::new_v4().to_string();
+        assert!(store.reserve(&agent, &fresh, later).unwrap());
+        assert_eq!(store.seen.len(), MAX_SEEN);
+        assert!(!store.seen.contains_key(&command));
+        assert!(store.seen.contains_key(&fresh));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 占位写下了、防重放记录没写成：撤掉占位，指令照常没执行，同 ID 之后还能执行，重启后也不报「被打断」
+    #[test]
+    fn failed_seen_write_rolls_back_reservation() {
+        let dir = std::env::temp_dir().join(format!("receipts-rollback-{}", uuid::Uuid::new_v4()));
+        let agent = uuid::Uuid::new_v4().to_string();
+        let command = uuid::Uuid::new_v4().to_string();
+        let exp = now_unix() + 3600;
+        let mut store = Receipts::open(&dir).unwrap();
+        fs::create_dir(dir.join(SEEN_PENDING)).unwrap();
+        assert!(store.reserve(&agent, &command, exp).is_err());
+        assert!(store.records.is_empty());
+        assert!(store.seen.is_empty());
+        assert!(!dir.join(&command).exists(), "磁盘上不能留占位");
+        assert_eq!(store.stats().incomplete, 0);
+
+        fs::remove_dir(dir.join(SEEN_PENDING)).unwrap();
+        drop(store);
+        let mut store = Receipts::open(&dir).unwrap();
+        assert!(store.pending(&agent).unwrap().is_empty());
+        assert!(store.reserve(&agent, &command, exp).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 }

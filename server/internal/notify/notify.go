@@ -22,6 +22,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"openxdr/server/ent"
 	"openxdr/server/ent/alert"
 	"openxdr/server/ent/incident"
@@ -37,17 +39,164 @@ type Notifier struct {
 	Client     *http.Client
 	// Rules 查规则作者：社区规则（DRL 1.1）要求基于命中的消息保留作者
 	Rules interface{ AuthorOf(id string) string }
+	// MaxTriageWait 等研判结论最多这么久，零值按 maxTriageWait
+	MaxTriageWait time.Duration
 
-	// 推送目标启用的时刻；未配置目标时为零值
+	// 推送目标启用的时刻（Settings.since 的缓存，每次接手任务重新读）；未配置目标时为零值
 	start time.Time
 	// 上次打"通知未送达"日志的时刻
 	warned time.Time
+	// 同一规则的推送节流：窗口内只推第一条，其余攒成一条汇总。每轮从库里读（见 loadBursts）：
+	// 攒下的事件已落通知标记，只留在进程内的话一重启就没了
+	bursts map[string]*burst
+}
+
+// failBudget 一轮里花在失败推送上的总时间上限，用完就结束本轮。按时间而不是次数：webhook 卡住时每条要等到超时，
+// 一轮几百条会堵上一个多小时；个别消息被立刻拒收很快，不该挡住后面的
+var failBudget = 30 * time.Second
+
+// burstWindow 同一规则在这段时间内只即时推第一条。2026-11-12 一次批量换钥匙让「SSH authorized_keys 持久化」
+// 等规则在 30 多台主机上各推一条，群里被刷屏；每个事件照常进复核列表，只是推送合并
+const burstWindow = 15 * time.Minute
+
+// maxHeldMessages 单条规则在 burst.Held 中最多保留的样本数（digest 本身只展前 20 条），
+// 超出仅累计 Overflow，防止 Webhook 故障期间 JSONB 无限膨胀拖垮整个通知循环。
+const maxHeldMessages = 20
+
+// burst 一条规则的节流状态：上次推送时刻与窗口内攒下的消息
+type burst struct {
+	Last     time.Time `json:"last"`
+	Held     []Message `json:"held,omitempty"`
+	Overflow int       `json:"overflow,omitempty"`
+}
+
+// burstKey 事件标题是「规则 @ 主机」，按规则合并
+func burstKey(title string) string {
+	if i := strings.LastIndex(title, " @ "); i > 0 {
+		return title[:i]
+	}
+	return title
+}
+
+// urgent 恶意或要求人审批遏制的事件从不节流
+func urgent(m Message) bool {
+	return m.Verdict == "malicious" || slices.Contains(m.ActionCodes, "review_response")
+}
+
+// hold 窗口内同规则已推过的，攒起来不即时推；返回 true 表示已攒下。
+// 窗口到期但汇总还没推出去的也继续攒，不能另开窗口把它们丢掉
+func (n *Notifier) hold(m Message, now time.Time) bool {
+	b := n.bursts[burstKey(m.Title)]
+	if urgent(m) || b == nil || (len(b.Held) == 0 && now.Sub(b.Last) >= burstWindow) {
+		return false
+	}
+	// 上一轮攒下后没来得及落通知标记的会再来一次，换成最新内容
+	if i := slices.IndexFunc(b.Held, func(h Message) bool { return h.IncidentID == m.IncidentID }); i >= 0 {
+		b.Held[i] = m
+	} else if len(b.Held) < maxHeldMessages {
+		b.Held = append(b.Held, m)
+	} else {
+		b.Overflow++
+	}
+	return true
+}
+
+// opened 即时推送成功后开窗口；紧急事件不参与节流
+func (n *Notifier) opened(m Message, now time.Time) {
+	if !urgent(m) {
+		n.bursts[burstKey(m.Title)] = &burst{Last: now}
+	}
+}
+
+// flush 窗口到期的规则把攒下的合成一条汇总推出去；推不出去的留到下一轮
+func (n *Notifier) flush(ctx context.Context, t Target, now time.Time) error {
+	var failed time.Duration
+	for key, b := range n.bursts {
+		if now.Sub(b.Last) < burstWindow {
+			continue
+		}
+		if len(b.Held) == 0 && b.Overflow == 0 {
+			delete(n.bursts, key)
+		} else {
+			body := digest(key, b.Held, b.Overflow, t.LinkBase)
+			began := time.Now()
+			if err := send(ctx, n.Client, t.URL, t.Format, payload(t.Format, Text{Title: key, Body: body}, body)); err != nil {
+				n.Settings.Record(ctx, err)
+				slog.Error("webhook 汇总推送失败，下周期重试", "rule", key, "err", err)
+				if failed += time.Since(began); failed >= failBudget {
+					return nil
+				}
+				continue
+			}
+			n.Settings.Record(ctx, nil)
+			b.Last, b.Held, b.Overflow = now, nil, 0
+		}
+		if err := n.Settings.saveBursts(ctx, n.bursts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// digest 汇总正文：每个事件一行（主机、AI 判定、级别），最多列 20 行
+func digest(key string, held []Message, overflow int, linkBase string) string {
+	var b strings.Builder
+	counts := map[string]int{}
+	var top int16
+	for _, m := range held {
+		counts[m.Verdict]++
+		top = max(top, m.Severity)
+	}
+	total := len(held) + overflow
+	fmt.Fprintf(&b, "📦【OpenXDR】%s：%d 分钟内又有 %d 个事件（已合并，不逐条推送）\n", key, int(burstWindow.Minutes()), total)
+	var parts []string
+	for _, v := range []string{"malicious", "suspicious", "benign", ""} {
+		if counts[v] > 0 {
+			label := map[string]string{"malicious": "恶意", "suspicious": "可疑", "benign": "良性", "": "未研判"}[v]
+			parts = append(parts, fmt.Sprintf("%s %d", label, counts[v]))
+		}
+	}
+	sev := fmt.Sprint(top)
+	if int(top) < len(severityText) && top > 0 {
+		sev = severityText[top]
+	}
+	fmt.Fprintf(&b, "🤖 AI 判定：%s｜最高级别：%s\n", strings.Join(parts, "，"), sev)
+	for i, m := range held {
+		if i == 20 {
+			break
+		}
+		host := m.Title
+		if j := strings.LastIndex(host, " @ "); j > 0 {
+			host = host[j+3:]
+		}
+		label := map[string]string{"malicious": "恶意", "suspicious": "可疑", "benign": "良性"}[m.Verdict]
+		if label == "" {
+			label = "未研判"
+		}
+		fmt.Fprintf(&b, "· %s｜%s", host, label)
+		if m.Link != "" {
+			fmt.Fprintf(&b, "｜%s", m.Link)
+		}
+		b.WriteString("\n")
+	}
+	if more := total - min(len(held), 20); more > 0 {
+		fmt.Fprintf(&b, "…另有 %d 个\n", more)
+	}
+	if linkBase != "" {
+		fmt.Fprintf(&b, "🔗 待复核列表：%s/incidents?status=review\n", linkBase)
+	}
+	return b.String()
 }
 
 func (n *Notifier) Run(ctx context.Context) {
 	if n.Client == nil {
-		n.Client = &http.Client{Timeout: 10 * time.Second}
+		n.Client = &http.Client{
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
+	// 别的节点执行期间可能停用又启用过，不能沿用上次接手时的缓存
+	n.start = time.Time{}
 	ticker := time.NewTicker(n.Interval)
 	defer ticker.Stop()
 	for {
@@ -57,6 +206,12 @@ func (n *Notifier) Run(ctx context.Context) {
 		case <-ticker.C:
 			if err := n.sweep(ctx); err != nil {
 				slog.Error("通知批次失败", "err", err)
+			}
+			if err := n.severeBenignDigest(ctx, time.Now()); err != nil {
+				slog.Error("高危良性每日汇总失败", "err", err)
+			}
+			if err := n.questionDigest(ctx, time.Now()); err != nil {
+				slog.Error("总控待答问题汇总失败", "err", err)
 			}
 			if err := n.sweepFindings(ctx); err != nil {
 				slog.Error("运维紧急风险通知失败", "err", err)
@@ -79,60 +234,121 @@ type verdict struct {
 }
 
 func (n *Notifier) sweep(ctx context.Context) error {
-	target := n.Settings.Load(ctx)
-	if target.URL == "" {
-		n.start = time.Time{}
-		return nil
-	}
-	if n.start.IsZero() {
-		n.start = time.Now()
-	}
-	incidents, err := n.DB.Incident.Query().
-		Where(incident.NotifiedAtIsNil(), incident.Not(review.DecoyOnly())).
-		Order(ent.Asc(incident.FieldCreatedAt)).
-		Limit(20).
-		All(ctx)
+	target, err := n.Settings.Current(ctx)
 	if err != nil {
 		return err
 	}
-
-	for _, inc := range incidents {
-		msg, err := n.message(ctx, inc, target.LinkBase)
+	if target.URL == "" {
+		n.start = time.Time{}
+		return n.Settings.clearEnabled(ctx)
+	}
+	if n.bursts, err = n.Settings.loadBursts(ctx); err != nil {
+		return err
+	}
+	if n.start.IsZero() {
+		if n.start, err = n.Settings.since(ctx); err != nil {
+			return err
+		}
+	}
+	const (
+		pageSize = 50
+		maxPages = 10
+	)
+	var cursorTime time.Time
+	var cursorID uuid.UUID
+	var failed time.Duration
+	for page := 0; page < maxPages; page++ {
+		q := n.DB.Incident.Query().
+			Where(incident.NotifiedAtIsNil(), incident.Not(review.DecoyOnly()))
+		if !cursorTime.IsZero() {
+			q = q.Where(incident.Or(
+				incident.CreatedAtGT(cursorTime),
+				incident.And(incident.CreatedAtEQ(cursorTime), incident.IDGT(cursorID)),
+			))
+		}
+		incidents, err := q.
+			Order(ent.Asc(incident.FieldCreatedAt), ent.Asc(incident.FieldID)).
+			Limit(pageSize).
+			All(ctx)
 		if err != nil {
 			return err
 		}
-		send, why := n.decide(inc, msg.Severity)
-		// 通知和待复核列表使用同一持久工作责任口径。
-		if usable(inc) && !inc.CreatedAt.Before(n.start) && inc.Status != "closed" && inc.Status != "false_positive" {
-			needed, err := n.DB.Incident.Query().Where(incident.IDEQ(inc.ID), review.Needed()).Exist(ctx)
+		if len(incidents) == 0 {
+			break
+		}
+		last := incidents[len(incidents)-1]
+		cursorTime, cursorID = last.CreatedAt, last.ID
+
+		for _, inc := range incidents {
+			msg, err := n.message(ctx, inc, target.LinkBase)
 			if err != nil {
 				return err
 			}
-			send = needed
-			if !needed {
-				send = false
-				why = "AI 已接管持续跟进"
+			send, why := n.decide(inc, msg.Severity)
+			// 通知和待复核列表使用同一持久工作责任口径。
+			if usable(inc) && !inc.CreatedAt.Before(n.start) && inc.Status != "closed" && inc.Status != "false_positive" {
+				needed, err := n.DB.Incident.Query().Where(incident.IDEQ(inc.ID), review.Needed()).Exist(ctx)
+				if err != nil {
+					return err
+				}
+				send = needed
+				if !needed {
+					send = false
+					why = "AI 已接管持续跟进"
+				}
+				// AI 判良性却因高危告警没有事实兜底要人确认的，不逐条推，进每日汇总
+				if needed {
+					daily, err := n.DB.Incident.Query().Where(incident.IDEQ(inc.ID), review.SevereBenign()).Exist(ctx)
+					if err != nil {
+						return err
+					}
+					if daily {
+						send = false
+						why = "高危良性待确认，进每日汇总"
+					}
+				}
 			}
-		}
-		if why == "wait" {
-			continue // 等研判，先不落标记
-		}
-		if !send || msg.Severity < target.MinSeverity {
+			if why == "wait" {
+				continue // 等研判，先不落标记
+			}
+			if !send || msg.Severity < target.MinSeverity {
+				if err := n.markNotified(ctx, inc); err != nil {
+					return err
+				}
+				continue
+			}
+			if n.hold(msg, time.Now()) {
+				// 先存下再落标记：中途出错最多重来一次，不会丢
+				if err := n.Settings.saveBursts(ctx, n.bursts); err != nil {
+					return err
+				}
+				if err := n.markNotified(ctx, inc); err != nil {
+					return err
+				}
+				continue
+			}
+			began := time.Now()
+			if err := n.post(ctx, target, msg); err != nil {
+				slog.Error("webhook 推送失败，下周期重试", "incident", inc.ID, "err", err)
+				if failed += time.Since(began); failed >= failBudget {
+					return nil
+				}
+				continue
+			}
 			if err := n.markNotified(ctx, inc); err != nil {
 				return err
 			}
-			continue
+			n.opened(msg, time.Now())
+			if err := n.Settings.saveBursts(ctx, n.bursts); err != nil {
+				return err
+			}
+			slog.Info("incident 已推送", "id", inc.ID)
 		}
-		if err := n.post(ctx, target, msg); err != nil {
-			slog.Error("webhook 推送失败，下周期重试", "incident", inc.ID, "err", err)
-			continue
+		if len(incidents) < pageSize {
+			break
 		}
-		if err := n.markNotified(ctx, inc); err != nil {
-			return err
-		}
-		slog.Info("incident 已推送", "id", inc.ID)
 	}
-	return nil
+	return n.flush(ctx, target, time.Now())
 }
 
 // decide 是否推送。返回 (false, "wait") 表示暂缓，(false, 其他) 表示静默跳过。
@@ -148,7 +364,7 @@ func (n *Notifier) decide(inc *ent.Incident, severity int16) (bool, string) {
 	// 研判连续失败到 giveUpAfter 次就不等了，AI 未启用也不等——照推，不拿旧结论静默掉升级。
 	// 普通新证据待重研判（冷却中）不在此列：旧结论仍可用，照它决定，不把通知卡在冷却上
 	if !usable(inc) {
-		if n.WaitTriage != nil && n.WaitTriage() && inc.TriageFailures < giveUpAfter {
+		if n.WaitTriage != nil && n.WaitTriage() && inc.TriageFailures < giveUpAfter && time.Since(waitingSince(inc)) < n.triageWait() {
 			return false, "wait"
 		}
 		return true, ""
@@ -176,6 +392,25 @@ func needsHumanEscalation(v verdict) bool {
 
 // giveUpAfter 研判连续失败这么多次后通知不再等结论
 const giveUpAfter = 3
+
+// maxTriageWait 等研判结论的默认上限。推理慢不计失败次数（见 triage.retryLater），没有这道上限，
+// 推理一直慢时通知会一直压着
+const maxTriageWait = 30 * time.Minute
+
+func (n *Notifier) triageWait() time.Duration {
+	if n.MaxTriageWait > 0 {
+		return n.MaxTriageWait
+	}
+	return maxTriageWait
+}
+
+// waitingSince 从什么时候开始等结论：升级类证据从升级时刻算，其余从事件创建算
+func waitingSince(inc *ent.Incident) time.Time {
+	if inc.UrgentAt != nil && review.IsUrgent(inc) {
+		return *inc.UrgentAt
+	}
+	return inc.CreatedAt
+}
 
 // usable incident 当前的 AI 结论能否代表它的全部证据
 func usable(inc *ent.Incident) bool {
@@ -236,6 +471,8 @@ func (n *Notifier) message(ctx context.Context, inc *ent.Incident, linkBase stri
 		}
 	} else if inc.TriageFailures > 0 {
 		m.Summary = fmt.Sprintf("AI 研判连续失败 %d 次，未等结论先推送", inc.TriageFailures)
+	} else if wait := n.triageWait(); time.Since(waitingSince(inc)) >= wait {
+		m.Summary = fmt.Sprintf("AI 研判 %d 分钟内还没出结论（推理较慢），未等结论先推送", int(wait.Minutes()))
 	}
 	if linkBase != "" {
 		m.Link = linkBase + "/?incident=" + m.IncidentID
@@ -427,7 +664,7 @@ type Text struct {
 	Link  string `json:"link,omitempty"`
 }
 
-// Webhook 推送任意文本，与 incident 通知共用目标与格式。未配置目标时 Send 什么都不做。
+// Webhook 推送任意文本，与 incident 通知共用目标与格式。未配置目标时 Send 什么都不做；配置读不出来时报错，不当作发送成功。
 type Webhook struct {
 	Settings *Settings
 	Client   *http.Client
@@ -436,8 +673,11 @@ type Webhook struct {
 // Send 的 path 是控制台内的相对链接，如 /?session=…，有链接前缀时才拼出来。
 // 结果计入通知健康；SendTo（发送测试）不计，未保存的配置不代表当前渠道。
 func (h *Webhook) Send(ctx context.Context, title, body, path string) error {
-	target := h.Settings.Load(ctx)
-	err := h.SendTo(ctx, target, title, body, path)
+	target, err := h.Settings.Current(ctx)
+	if err != nil {
+		return err
+	}
+	err = h.SendTo(ctx, target, title, body, path)
 	if target.URL != "" {
 		h.Settings.Record(ctx, err)
 	}
@@ -451,7 +691,10 @@ func (h *Webhook) SendTo(ctx context.Context, target Target, title, body, path s
 	}
 	client := h.Client
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = &http.Client{
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	t := Text{Title: title, Body: body}
 	if path != "" && target.LinkBase != "" {

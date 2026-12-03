@@ -22,7 +22,7 @@ import (
 func TestAuditTrackOpenCannotEraseConcurrentHumanResolution(t *testing.T) {
 	ctx, db := testdb.New(t)
 	g := db.Group.Create().SetName("audit-human-fence").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
 	actor := db.User.Create().SetUsername("analyst").SetPasswordHash("test").SetRole("analyst").SaveX(ctx)
 	session := db.AgentSession.Create().SetKind("chat").SetInitiator(actor.Username).SetGroupID(g.ID).SetModel("m").SetStatus("running").SaveX(ctx)
 	f := db.Finding.Create().SetGroupID(g.ID).SetAssetID(a.ID).SetKey("service").SetTitle("service failed").SetWork(findings.EncodeWork(findings.Work{Version: 2, Plan: "original", RepairAttempts: 1})).SaveX(ctx)
@@ -61,12 +61,12 @@ func TestAuditTrackOpenCannotEraseConcurrentHumanResolution(t *testing.T) {
 func TestAuditFindingReviewCannotOverwriteConcurrentRepairBudget(t *testing.T) {
 	ctx, db := testdb.New(t)
 	g := db.Group.Create().SetName("audit-budget-fence").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
 	session := db.AgentSession.Create().SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SetCreatedAt(time.Now().Add(-time.Minute)).SaveX(ctx)
 	f := db.Finding.Create().SetGroupID(g.ID).SetAssetID(a.ID).SetKey("service").SetTitle("service failed").SetWork(findings.EncodeWork(findings.Work{Version: 2, OriginalTitle: "service failed", OriginalProblem: "service failed", RepairAttempts: 1})).SaveX(ctx)
 	now := time.Now()
 	c := db.Command.Create().SetAssetID(a.ID).SetKind("exec").SetCmd("systemctl show --property=ActiveState -- worker.service").SetStatus("succeeded").SetExitCode(0).SetStdout("ActiveState=active").SetCreatedAt(now.Add(-time.Second)).SetCompletedAt(now).SaveX(ctx)
-	svc := &Service{DB: db, ReviewFinding: func(_ context.Context, _ *ent.AgentSession, _ *ent.Finding, _ []*ent.Command) (bool, string, error) {
+	svc := &Service{DB: db, ReviewFinding: func(_ context.Context, _ *ent.AgentSession, _ *ent.Finding, _ []*ent.Command, _ findings.Resolution) (bool, string, error) {
 		current := db.Finding.GetX(ctx, f.ID)
 		var work findings.Work
 		if err := json.Unmarshal(current.Work, &work); err != nil {
@@ -98,7 +98,7 @@ func TestAuditFindingReviewCannotOverwriteConcurrentRepairBudget(t *testing.T) {
 func TestAuditRiskFollowupSurvivesRuntimeRelease(t *testing.T) {
 	ctx, db := testdb.New(t)
 	g := db.Group.Create().SetName("audit-risk-release").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
 	now := time.Now()
 	session := db.AgentSession.Create().SetKind("task").SetInitiator("system").SetGroupID(g.ID).SetModel("m").SetStatus("running").SetCreatedAt(now.Add(-time.Minute)).SaveX(ctx)
 	f := db.Finding.Create().SetGroupID(g.ID).SetAssetID(a.ID).SetKey("capacity").SetTitle("根分区空间不足").SetSeverity("medium").SetWorkAttempts(20).SetWorkSessionID(session.ID).SetWorkLeaseUntil(now.Add(30 * time.Minute)).SetWork(findings.EncodeWork(findings.Work{Version: 2, OriginalTitle: "根分区空间不足", RepairAttempts: 0})).SaveX(ctx)
@@ -123,7 +123,7 @@ func TestAuditRiskFollowupSurvivesRuntimeRelease(t *testing.T) {
 func TestAuditRealRecoveryAllowsNewRiskEpisodeEscalation(t *testing.T) {
 	ctx, db := testdb.New(t)
 	g := db.Group.Create().SetName("audit-risk-episodes").SaveX(ctx)
-	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SaveX(ctx)
+	a := db.Asset.Create().SetHostname("a").SetGroupID(g.ID).SetOs("linux").SaveX(ctx)
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	old := now.Add(-40 * time.Minute)
 	oldEscalation := now.Add(-30 * time.Minute)

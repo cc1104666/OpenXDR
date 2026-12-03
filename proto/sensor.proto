@@ -24,12 +24,15 @@ message SensorRegisterRequest {
   string version = 3;
   string arch = 4;            // Rust std::env::consts::ARCH，如 x86_64
   string binary_sha256 = 5;   // 当前运行的二进制哈希，空表示不支持自动升级
+  string os = 6;              // Rust std::env::consts::OS，如 linux / windows；老版本探针不带，按 linux
 }
 
 message SensorRegisterResponse {
   // 分发目录里的版本与探针当前二进制不同时给出，探针下载、校验、自检后替换重启
   string upgrade_sha256 = 1;
   string upgrade_platform = 2;
+  // 发布私钥对（域前缀 + 平台 + 安装包哈希）的 Ed25519 签名（64 字节）；未签名则为空
+  bytes upgrade_signature = 3;
 }
 
 message SensorHealthRequest {

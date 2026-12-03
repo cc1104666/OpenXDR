@@ -5,8 +5,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/google/uuid"
-
 	"openxdr/server/ent"
 	entcontainment "openxdr/server/ent/containment"
 	"openxdr/server/ent/predicate"
@@ -20,10 +18,12 @@ var reverse = map[string]string{
 	"block_network":     "unblock_network",
 	"quarantine_file":   "restore_file",
 	"disable_account":   "enable_account",
+	// SSO 账号由 server 直接调 Authentik 恢复，不经 agent（见 sso.go 的 LiftSSO）
+	KindSSO: "enable_sso_account",
 }
 
 // ErrNotLiftable 这条处置不在生效中，或动作撤不回（结束进程）
-var ErrNotLiftable = errors.New("只有生效中的封锁、隔离与已执行的隔离文件、锁定账号可以解除")
+var ErrNotLiftable = errors.New("只有生效中或执行结果未知的封锁、隔离与已执行的隔离文件、锁定账号可以解除")
 
 // Lift 人工解除或恢复一条处置：先原子预留确定性 LiftCommandID 再下发恢复动作，收到成功回执才经对账记 lifted。
 // 已有解除指令在途或结果未知时不重复建指令；解除时间之前的证据不再触发同一处置（见 decide），新的证据照样会。
@@ -32,41 +32,37 @@ func Lift(ctx context.Context, db *ent.Client, hub *response.Hub, c *ent.Contain
 	if err != nil {
 		return nil, err
 	}
-	if !Liftable(curr) {
+	initial, err := initialStatus(ctx, db, curr)
+	if err != nil {
+		return nil, err
+	}
+	if !Liftable(curr, initial) {
 		return nil, ErrNotLiftable
+	}
+	if curr.Kind == KindSSO {
+		return nil, errors.New("SSO 账号恢复须经身份源接口（LiftSSO），不能经 agent 下发")
 	}
 	reason := buildManualLiftReason(curr.Reason, actor, why)
 
-	existingCmd, cmdID, prevFailedID, err := resolveLiftCommand(ctx, db, curr)
+	existingCmd, cmdID, _, err := resolveLiftCommand(ctx, db, curr)
 	if err != nil {
 		return nil, err
 	}
 	if existingCmd != nil {
 		return settleExistingLift(ctx, db, curr, existingCmd, actor, reason)
 	}
-	// 若当前记录已预留同一待下发 cmdID，说明另一并发调用正在下发该指令，绝不重复建单或重送。
-	if curr.LiftCommandID != nil && *curr.LiftCommandID == cmdID {
-		if curr.LiftedBy == nil || *curr.LiftedBy == "" || curr.Reason != reason {
-			_ = db.Containment.Update().
-				Where(entcontainment.IDEQ(curr.ID), entcontainment.LiftCommandIDEQ(cmdID)).
-				SetLiftedBy(actor).SetReason(reason).Exec(ctx)
-		}
-		return db.Containment.Get(ctx, curr.ID)
-	}
+	// 已预留同一 cmdID 却没有这条指令：上次在建单前失败或进程中断，也可能另一调用正在建单。
+	// 照常按同一个 ID 预留并下发：Hub.Issue 按 ID 幂等，不会重复建单或重送
 
 	reserve := db.Containment.Update().
 		Where(
 			entcontainment.IDEQ(curr.ID),
-			entcontainment.StateIn(entcontainment.StateActive, entcontainment.StateExecuted),
+			entcontainment.StateIn(liftableStates...),
+			sameLiftCommandPredicate(curr),
 		).
 		SetLiftCommandID(cmdID).
 		SetLiftedBy(actor).
 		SetReason(reason)
-	if prevFailedID == uuid.Nil {
-		reserve.Where(entcontainment.LiftCommandIDIsNil())
-	} else {
-		reserve.Where(entcontainment.LiftCommandIDEQ(prevFailedID))
-	}
 	n, err := reserve.Save(ctx)
 	if err != nil {
 		return nil, err
@@ -76,7 +72,11 @@ func Lift(ctx context.Context, db *ent.Client, hub *response.Hub, c *ent.Contain
 		if getErr != nil {
 			return nil, getErr
 		}
-		if !Liftable(latest) {
+		initial, err := initialStatus(ctx, db, latest)
+		if err != nil {
+			return nil, err
+		}
+		if !Liftable(latest, initial) {
 			return nil, ErrNotLiftable
 		}
 		existingCmd, _, _, err := resolveLiftCommand(ctx, db, latest)
@@ -94,16 +94,18 @@ func Lift(ctx context.Context, db *ent.Client, hub *response.Hub, c *ent.Contain
 		CommandID: cmdID, AssetID: curr.AssetID, Kind: kind, Target: curr.Target, IncidentID: curr.IncidentID, IssuedBy: actor,
 	})
 	if issueErr != nil && !errors.Is(issueErr, response.ErrDeliveryUnknown) && cmd == nil {
-		if _, lookupErr := db.Command.Get(ctx, cmdID); ent.IsNotFound(lookupErr) {
+		wctx, cancel := detached(ctx)
+		defer cancel()
+		if _, lookupErr := db.Command.Get(wctx, cmdID); ent.IsNotFound(lookupErr) {
 			rollback := db.Containment.Update().
 				Where(entcontainment.IDEQ(curr.ID), entcontainment.LiftCommandIDEQ(cmdID)).
 				ClearLiftedBy().SetReason(curr.Reason)
-			if prevFailedID == uuid.Nil {
+			if curr.LiftCommandID == nil {
 				rollback.ClearLiftCommandID()
 			} else {
-				rollback.SetLiftCommandID(prevFailedID)
+				rollback.SetLiftCommandID(*curr.LiftCommandID)
 			}
-			_ = rollback.Exec(ctx)
+			_ = rollback.Exec(wctx)
 		}
 		return nil, issueErr
 	}
@@ -118,7 +120,7 @@ func Lift(ctx context.Context, db *ent.Client, hub *response.Hub, c *ent.Contain
 		if cmd.Status == "failed" {
 			_ = db.Containment.Update().
 				Where(entcontainment.IDEQ(curr.ID), entcontainment.LiftCommandIDEQ(cmd.ID)).
-				ClearLiftedBy().Exec(ctx)
+				ClearLiftedBy().ClearLiftCommandID().Exec(ctx)
 		}
 		return nil, errors.New("恢复指令下发失败：" + detail)
 	}
@@ -153,12 +155,12 @@ func settleExistingLift(ctx context.Context, db *ent.Client, curr *ent.Containme
 			ended = *prev.CompletedAt
 		}
 		_ = db.Containment.Update().
-			Where(entcontainment.IDEQ(curr.ID), entcontainment.StateIn(entcontainment.StateActive, entcontainment.StateExecuted), sameLiftCommandPredicate(curr)).
+			Where(entcontainment.IDEQ(curr.ID), entcontainment.StateIn(liftableStates...), sameLiftCommandPredicate(curr)).
 			SetLiftCommandID(prev.ID).SetState(entcontainment.StateLifted).SetLiftedBy(actor).SetEndedAt(ended).SetReason(reason).Exec(ctx)
 		return db.Containment.Get(ctx, curr.ID)
 	case "sent", "pending", "unknown":
 		upd := db.Containment.Update().
-			Where(entcontainment.IDEQ(curr.ID), entcontainment.StateIn(entcontainment.StateActive, entcontainment.StateExecuted), sameLiftCommandPredicate(curr)).
+			Where(entcontainment.IDEQ(curr.ID), entcontainment.StateIn(liftableStates...), sameLiftCommandPredicate(curr)).
 			SetLiftCommandID(prev.ID).SetReason(reason)
 		if curr.LiftedBy == nil || *curr.LiftedBy == "" {
 			upd.SetLiftedBy(actor)
@@ -180,8 +182,29 @@ func buildManualLiftReason(base, actor, why string) string {
 	return appendReasonOnce(base, suffix)
 }
 
-// Liftable 这条处置现在能不能人工解除或恢复
-func Liftable(c *ent.Containment) bool {
+// liftableStates 能下发解除的状态；pending 只限初次指令结果未知的（见 Liftable）
+var liftableStates = []entcontainment.State{entcontainment.StateActive, entcontainment.StateExecuted, entcontainment.StatePending}
+
+// Liftable 这条处置现在能不能人工解除或恢复。initial 是初次处置指令的回执状态：
+// 结果未知（unknown）而停在 pending 的可能已经生效，允许解除，下发恢复动作兜底；
+// 仍在途（sent/pending）的不行，恢复动作可能抢在处置前面执行
+func Liftable(c *ent.Containment, initial string) bool {
 	_, ok := reverse[c.Kind]
-	return ok && (c.State == entcontainment.StateActive || c.State == entcontainment.StateExecuted)
+	return ok && (c.State == entcontainment.StateActive || c.State == entcontainment.StateExecuted ||
+		c.State == entcontainment.StatePending && initial == "unknown" && c.Kind != KindSSO)
+}
+
+// initialStatus 停在 pending 的处置的初次指令回执状态；其他状态用不到，返回空
+func initialStatus(ctx context.Context, db *ent.Client, c *ent.Containment) (string, error) {
+	if c.State != entcontainment.StatePending || c.CommandID == nil {
+		return "", nil
+	}
+	cmd, err := db.Command.Get(ctx, *c.CommandID)
+	if ent.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return cmd.Status, nil
 }

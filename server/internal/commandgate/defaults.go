@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -14,13 +15,22 @@ import (
 	"openxdr/server/ent/predicate"
 )
 
-// cmdPos 命令位置：开头、shell 分隔符或引号之后，或 sudo/nohup/xargs 等包装之后，允许绝对路径。
+// cmdPos 命令位置：开头、shell 分隔符或引号之后，或 sudo/doas/nohup/exec/xargs/env/timeout/nice/setsid 等包装之后，允许绝对路径。
 // 只给与只读命令参数撞名的程序用（last reboot、getent passwd 不该挂起），其余用 \b 宽匹配。
-const cmdPos = `(?:^|[;&|(\x60'"\n]|\b(?:sudo|doas|nohup|exec|xargs)\s)\s*(?:-\S+\s+)*(?:(?:/usr)?(?:/local)?/s?bin/)?`
+// command 只认 -p（-v/-V 是查找不是执行）。
+const cmdPos = `(?:^|[;&|(\x60'"\n]|\b(?:sudo|doas|nohup|exec|xargs|env|timeout|nice|setsid|stdbuf|ionice|busybox|taskset|chrt)\s+(?:` + wrapArg + `)*|\bcommand\s+(?:-p\s+)?)\s*(?:(?:/usr)?(?:/local)?/s?bin/)?`
 
-// legacyCmdPos 旧版命令位置前缀：允许任意路径，`awk ... "$3==0" /etc/passwd` 这种读文件的命令也会被当成在执行 passwd。
-// 只留着给 UpgradeDefaults 认出库里还是旧写法的默认条目
-const legacyCmdPos = `(?:^|[;&|(\x60'"\n]|\b(?:sudo|doas|nohup|exec|xargs)\s)\s*(?:-\S+\s+)*(?:[^\s;&|'"]*/)?`
+// wrapArg 包装命令自己的参数：带值的单字母选项（-u root、-s KILL、-n 5）、其他选项、环境变量赋值、时长与优先级之类的数字。
+// 只有这几种包装选项会吃掉下一个词，-E、-10、-c3 不吃，免得 sudo -E grep reboot 被当成执行 reboot
+const wrapArg = `(?:-[aCdDeghiIkLnopPrRsStuU]\s+[^-\s;&|]\S*|-\S+|[A-Za-z_][A-Za-z0-9_]*=\S*|\d[\w.:,]*)\s+`
+
+// oldCmdPos 历次上线过的命令位置前缀，只留着给 UpgradeDefaults 认出库里还是旧写法的默认条目。
+// 最早那版允许任意路径，`awk ... "$3==0" /etc/passwd` 这种读文件的命令也会被当成在执行 passwd
+var oldCmdPos = []string{
+	`(?:^|[;&|(\x60'"\n]|\b(?:sudo|doas|nohup|exec|xargs)\s)\s*(?:-\S+\s+)*(?:[^\s;&|'"]*/)?`,
+	`(?:^|[;&|(\x60'"\n]|\b(?:sudo|doas|nohup|exec|xargs)\s)\s*(?:-\S+\s+)*(?:(?:/usr)?(?:/local)?/s?bin/)?`,
+	`(?:^|[;&|(\x60'"\n]|\b(?:sudo|doas|nohup|exec|xargs|command)\s+|\benv\s+(?:(?:-\S+|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*|\btimeout\s+(?:-\S+\s+(?:[^-\s;&|]+\s+)?)*\d+[smhd]?\s+|\bnice\s+(?:(?:-n\s*-?\d+|-\d+)\s+)?)\s*(?:-\S+\s+)*(?:(?:/usr)?(?:/local)?/s?bin/)?`,
+}
 
 // DefaultAIDeny 新建组自带的 AI 高风险命令名单：在整条命令里非锚定搜索，任一段命中即挂起等组管理员批准，
 // 其余命令直接执行。只覆盖破坏性、改配置、停服务与读密钥的操作，只读巡检不受影响。
@@ -61,6 +71,7 @@ var DefaultAIDeny = append([]string{
 	`\btee\s+(?:-\S+\s+)*["']?/(?:etc|boot|usr|bin|sbin|lib(?:32|64)?)(?:[/\s"']|$)`,
 	// 读密钥：shadow 与 SSH 私钥（.pub 公钥不算）
 	`/etc/g?shadow\b`,
+	`\bgetent\s+(?:[^;&|\n]*\s)?g?shadow\b`,
 	`\bid_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?(?:$|[^\w.]|\.(?:$|[^p]|p(?:$|[^u]|u(?:$|[^b]))))`,
 	// Windows（PowerShell）
 	`(?i)\b(?:Stop|Restart)-Computer\b`,
@@ -75,7 +86,7 @@ var DefaultAIDeny = append([]string{
 	`(?i)\b(?:Stop-Process|taskkill)\b`,
 	`(?i)\bnetsh(?:\.exe)?\s+advfirewall\s+(?:firewall\s+)?(?:set|add|delete|reset|import)\b`,
 	`(?i)\b(?:New|Set|Remove|Disable|Enable)-NetFirewall\w+`,
-}, containerDeny...)
+}, slices.Concat(containerDeny, fileDeny, kernelDeny)...)
 
 // containerDeny 容器重建、拉起与删除：compose 编排、docker / podman 的容器与镜像生命周期、写 compose 文件。
 // 非锚定搜索，套在 pct exec、docker exec、lxc-attach、sh -c 里照样命中；ps、logs、inspect 这类查看不命中
@@ -85,9 +96,24 @@ var containerDeny = []string{
 	`(?:>|\btee\s+(?:-\S+\s+)*)\s*["']?[^\s;&|'"<>]*compose[^\s;&|'"<>]*\.ya?ml\b`,
 }
 
+// fileDeny 删文件与回收缓存：曾在硬拒绝清单里，改为交 AI 审计员评审；系统目录、数据与备份仍硬拒绝（review.go）
+var fileDeny = []string{
+	cmdPos + `(?:rm|unlink|shred|truncate)\b`,
+	`\bfind\b[^;&|]*\s-delete\b`,
+	`\bdocker\s+(?:image|builder|system|container)\s+prune\b`,
+	`\bapt(?:-get)?\s+(?:-\S+\s+)*(?:clean|autoclean)\b`,
+}
+
+// kernelDeny 改内核参数：sysctl 赋值与加载（含长选项缩写），以及直接写 /proc/sys。
+// core_pattern 之类的参数能让内核以 root 执行任意程序；只查看的 sysctl -a、sysctl -n 不命中
+var kernelDeny = []string{
+	cmdPos + `sysctl\b[^;&|\n]*(?:=|\s-[a-zA-Z]*[wpf]|\s--[wls])`,
+	`(?:>|\btee\s+(?:-\S+\s+)*)\s*["']?/proc/sys/`,
+}
+
 // defaultsAdded 已上线后才加进默认名单的条目，下标 + 1 是默认名单版本号，只许往后追加。
 // 老库里已有默认名单的组由 UpgradeDefaults 按版本补上，每个版本只补一次
-var defaultsAdded = [][]string{containerDeny}
+var defaultsAdded = [][]string{containerDeny, fileDeny, kernelDeny}
 
 // defaultsVersionKey settings 表里记已补到第几版默认名单
 const defaultsVersionKey = "commandgate.defaults_version"
@@ -107,15 +133,17 @@ func SeedDefaults(ctx context.Context, db *ent.Client, groupID uuid.UUID) error 
 func UpgradeDefaults(ctx context.Context, db *ent.Client) error {
 	total := 0
 	for _, pattern := range DefaultAIDeny {
-		old := strings.Replace(pattern, cmdPos, legacyCmdPos, 1)
-		if old == pattern {
+		if !strings.Contains(pattern, cmdPos) {
 			continue
 		}
-		n, err := db.CommandPolicy.Update().Where(commandpolicy.PatternEQ(old)).SetPattern(pattern).Save(ctx)
-		if err != nil {
-			return err
+		for _, prev := range oldCmdPos {
+			old := strings.Replace(pattern, cmdPos, prev, 1)
+			n, err := db.CommandPolicy.Update().Where(commandpolicy.PatternEQ(old)).SetPattern(pattern).Save(ctx)
+			if err != nil {
+				return err
+			}
+			total += n
 		}
-		total += n
 	}
 	if total > 0 {
 		slog.Info("默认高风险名单已升级到新写法", "rows", total)

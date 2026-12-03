@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/google/uuid"
 	"net/http"
@@ -18,6 +19,10 @@ import (
 var glmModel = regexp.MustCompile(`(?i)(^|/)glm[-_.]`)
 
 var deepseekThinkingModel = regexp.MustCompile(`(?i)(^|/)deepseek-(v4-)?(flash|pro)$`)
+
+// ShortReplyTokens 短结论调用（审核、标注、解释）的输出上限。按结论本身的长度给几百 token 不行：
+// 有的模型关不掉思考（如官方接口的 GLM-5.3），还没写到结论就被截断，审核一律按拒绝或不可用处理
+const ShortReplyTokens = 8000
 
 // templateNoThinking 自部署 vLLM 的模型名常是路径（如 /model），按名字认不出是哪家：
 // 开了 AI_TEMPLATE_NO_THINKING 后，认不出的模型关思考时同时发 DeepSeek 与 GLM/Qwen 的模板参数，模板只认自己那个
@@ -180,7 +185,7 @@ func (l *LLM) chatOnce(ctx context.Context, baseURL, model, apiKey string, msgs 
 		if ctx.Err() != nil {
 			return Message{}, ctx.Err()
 		}
-		return Message{}, &LLMTransportError{}
+		return Message{}, l.transportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -198,6 +203,10 @@ func (l *LLM) chatOnce(ctx context.Context, baseURL, model, apiKey string, msgs 
 		} `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		// 客户端超时同样会在读响应正文时触发
+		if ctx.Err() == nil && isTimeout(err) {
+			return Message{}, l.transportError(err)
+		}
 		return Message{}, err
 	}
 	if l.OnUsage != nil {
@@ -208,6 +217,15 @@ func (l *LLM) chatOnce(ctx context.Context, baseURL, model, apiKey string, msgs 
 	}
 	out.Choices[0].Message.FinishReason = out.Choices[0].FinishReason
 	return out.Choices[0].Message, nil
+}
+
+// Truncated 回复到输出上限、没写完时返回错误。短输出的调用方要先查它再解析：截断的回复不能当结论，
+// 也不该报成格式错误，让人找不到真正的原因
+func (m Message) Truncated() error {
+	if m.FinishReason != "length" {
+		return nil
+	}
+	return errors.New("模型回复超过输出上限被截断，常见原因是思考占满了输出，请检查模型的思考设置（路径型模型名见 AI_TEMPLATE_NO_THINKING）")
 }
 
 // LLMHTTPError 保留状态码供诊断，不携带响应正文与请求凭据。

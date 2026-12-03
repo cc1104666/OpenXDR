@@ -14,18 +14,51 @@ use super::inventory::{Owner, Proto};
 use super::inventory_linux::Scanner;
 use super::netwatch::{self, ConnInfo, ConnSampler};
 use super::{
-    ACTIVITY_LAUNCH, ACTIVITY_TERMINATE, EventSink, ProcessInfo, ProcessRegistry, container,
-    emit_process, netlink, poll, seeded_registry, username_of,
+    ACTIVITY_LAUNCH, ACTIVITY_TERMINATE, EventSink, LoginProbe, ProcessInfo, ProcessRegistry,
+    container, emit_process, hash, netlink, poll, resolve_launch_exe, seeded_registry, sshsession,
+    stdio_socket_event, stdiosock,
 };
 use crate::pb::AgentEvent;
+
+/// 与 ebpf/src/main.rs 的 ARGV_BUF 一致
+const ARGV_BUF: usize = 2048;
 
 // 与 ebpf/src/main.rs 中的定义保持一致
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ExecEvent {
     pid: u32,
+    /// fork 时记下的父进程，0 表示没记到
+    ppid: u32,
+    uid: u32,
+    /// argv 用掉的字节（参数以 0 分隔），0 表示内核没抓到命令行
+    argv_len: u32,
+    argv_truncated: u32,
     comm: [u8; 16],
     filename: [u8; 256],
+    argv: [u8; ARGV_BUF],
+}
+
+impl ExecEvent {
+    /// 内核抓到的命令行，参数之间用空格连起来（与读 /proc/<pid>/cmdline 同一写法，空参数略去）；
+    /// 截断的末尾标「…」。没抓到返回 None
+    fn cmd_line(&self) -> Option<String> {
+        let used = &self.argv[..(self.argv_len as usize).min(ARGV_BUF)];
+        let line = used
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(String::from_utf8_lossy)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if line.is_empty() {
+            return None;
+        }
+        Some(if self.argv_truncated != 0 {
+            line + " …"
+        } else {
+            line
+        })
+    }
 }
 
 // 与 ebpf/src/main.rs 中的定义保持一致
@@ -35,6 +68,14 @@ struct ExitEvent {
     pid: u32,
     code: i32,
     has_code: u32,
+}
+
+// 与 ebpf/src/main.rs 中的定义保持一致
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DupEvent {
+    pid: u32,
+    fd: u32,
 }
 
 // 与 ebpf/src/main.rs 中的定义保持一致
@@ -56,10 +97,12 @@ struct ConnEvent {
 /// 实现者必须是 `#[repr(C)]`、只由整数与整数数组组成的类型：任意字节序列都是它的合法值。
 unsafe trait Pod: Copy {}
 
-// SAFETY: 三个事件结构都是 #[repr(C)]，字段只有 u32 / i32 / u16 与 [u8; N]，任意位模式都合法
+// SAFETY: 事件结构都是 #[repr(C)]，字段只有 u32 / i32 / u16 与 [u8; N]，任意位模式都合法
 unsafe impl Pod for ExecEvent {}
 // SAFETY: 同上，字段为 u32 / i32 / u32
 unsafe impl Pod for ExitEvent {}
+// SAFETY: 同上，字段为两个 u32
+unsafe impl Pod for DupEvent {}
 // SAFETY: 同上，字段为 u32 / u16 与两个 [u8; 16]
 unsafe impl Pod for ConnEvent {}
 
@@ -232,6 +275,7 @@ fn start_process(
     let mut bpf = load()?;
     attach_tracepoint(&mut bpf, "sched_process_exec", "sched")?;
     attach_tracepoint(&mut bpf, "sched_process_exit", "sched")?;
+    attach_exec_context(&mut bpf);
 
     let mut events: AsyncPerfEventArray<_> = bpf
         .take_map("EVENTS")
@@ -240,6 +284,7 @@ fn start_process(
 
     let mut exits: AsyncPerfEventArray<_> =
         bpf.take_map("EXITS").ok_or("EXITS map 缺失")?.try_into()?;
+    let graves: Shared<Graves> = Default::default();
 
     // 退出码独立降级：没有 syscalls tracepoint（内核没开 FTRACE_SYSCALLS）时退出事件照报，只是不带退出码
     if let Err(e) = attach_tracepoint(&mut bpf, "sys_enter_exit_group", "syscalls") {
@@ -249,14 +294,20 @@ fn start_process(
     // exec 事件按 CPU 分发到多个任务，进程血缘是全局的，注册表要共享。
     // exec 频率远低于包速率，这把锁的争用可以忽略。
     for cpu in online_cpus().map_err(|(_, e)| e)? {
-        let mut buf = events.open(cpu, None)?;
+        // 事件带着命令行有 2 KiB 多，默认两页的缓冲经不起登录、构建这类成串的 exec，给 128 KiB
+        let mut buf = events.open(cpu, Some(EXEC_BUFFER_PAGES))?;
         let tx = tx.clone();
         let agent_id = agent_id.to_string();
-        let registry = registry.clone();
+        let (registry, graves) = (registry.clone(), graves.clone());
         readers.spawn(async move {
             let mut bufs = (0..8)
                 .map(|_| bytes::BytesMut::with_capacity(2048))
                 .collect::<Vec<_>>();
+            // 富化（哈希、等 journald）放进子任务并发跑，读取循环不等它：登记按到达顺序同步做完，
+            // 不会因为前一条在算哈希而拖后。但 exec 与 exit 是两组按 CPU 分开的缓冲、各自的读取任务，
+            // 彼此没有先后保证：短命进程的退出可能先于它的 exec 登记被处理，由墓碑（Graves）兜住。
+            // 读取任务被撤时子任务随 JoinSet 一起撤
+            let mut enrich = tokio::task::JoinSet::new();
             loop {
                 let Ok(batch) = buf.read_events(&mut bufs).await else {
                     return;
@@ -265,15 +316,22 @@ fn start_process(
                     let Some(ev) = decode::<ExecEvent>(b) else {
                         continue;
                     };
-                    let events = {
-                        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-                        to_agent_event(&agent_id, &mut reg, &ev)
-                    };
-                    for event in events {
-                        if !tx.send(event) {
-                            return;
-                        }
+                    let pending = register_exec(&registry, &graves, &ev);
+                    while enrich.try_join_next().is_some() {}
+                    if enrich.len() >= MAX_ENRICH {
+                        enrich.join_next().await;
                     }
+                    let (agent_id, registry, tx) = (agent_id.clone(), registry.clone(), tx.clone());
+                    enrich.spawn(async move {
+                        for event in finish_exec(&agent_id, &registry, pending).await {
+                            if !tx.send(event) {
+                                return;
+                            }
+                        }
+                    });
+                }
+                if tx.is_closed() {
+                    return;
                 }
             }
         });
@@ -283,7 +341,7 @@ fn start_process(
         let mut buf = exits.open(cpu, None)?;
         let tx = tx.clone();
         let agent_id = agent_id.to_string();
-        let registry = registry.clone();
+        let (registry, graves) = (registry.clone(), graves.clone());
         readers.spawn(async move {
             let mut bufs = (0..8)
                 .map(|_| bytes::BytesMut::with_capacity(256))
@@ -296,10 +354,7 @@ fn start_process(
                     let Some(ev) = decode::<ExitEvent>(b) else {
                         continue;
                     };
-                    let events = {
-                        let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
-                        to_exit_event(&agent_id, &mut reg, &ev)
-                    };
+                    let events = to_exit_event_async(&agent_id, &registry, &graves, &ev).await;
                     for event in events {
                         if !tx.send(event) {
                             return;
@@ -310,11 +365,135 @@ fn start_process(
         });
     }
 
+    start_stdio(&mut bpf, &mut readers, agent_id, tx, registry)?;
+
     tx.capability("process", "ebpf", "active");
     Ok(Pipeline {
         _readers: readers,
         _bpf: bpf,
         udp: false,
+    })
+}
+
+/// 标准输入输出被 dup 覆盖的事件（见 stdiosock）。没有 syscalls tracepoint（内核没开 FTRACE_SYSCALLS）
+/// 或某个系统调用不存在（arm64 没有 dup2）就跳过那一个，三个都挂不上时只是少这一类检测，进程采集照常
+fn start_stdio(
+    bpf: &mut aya::Ebpf,
+    readers: &mut tokio::task::JoinSet<()>,
+    agent_id: &str,
+    tx: &EventSink,
+    registry: &Shared<ProcessRegistry>,
+) -> Result<(), BoxError> {
+    use aya::maps::perf::AsyncPerfEventArray;
+    use aya::util::online_cpus;
+
+    let attached = ["sys_exit_dup", "sys_exit_dup2", "sys_exit_dup3"]
+        .into_iter()
+        .filter(|name| match attach_tracepoint(bpf, name, "syscalls") {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("{name} 不可用（{e}）");
+                false
+            }
+        })
+        .count();
+    if attached == 0 {
+        eprintln!("标准输入输出重定向检测不可用");
+        return Ok(());
+    }
+    let mut dups: AsyncPerfEventArray<_> =
+        bpf.take_map("DUPS").ok_or("DUPS map 缺失")?.try_into()?;
+    let seen: Shared<stdiosock::Seen> = Default::default();
+    for cpu in online_cpus().map_err(|(_, e)| e)? {
+        let mut buf = dups.open(cpu, None)?;
+        let (tx, agent_id) = (tx.clone(), agent_id.to_string());
+        let (registry, seen) = (registry.clone(), seen.clone());
+        readers.spawn(async move {
+            let mut bufs = (0..16)
+                .map(|_| bytes::BytesMut::with_capacity(64))
+                .collect::<Vec<_>>();
+            loop {
+                let Ok(batch) = buf.read_events(&mut bufs).await else {
+                    return;
+                };
+                for b in bufs.iter().take(batch.read) {
+                    let Some(ev) = decode::<DupEvent>(b) else {
+                        continue;
+                    };
+                    // 绝大多数是 shell 的管道与重定向，读一次 /proc 就排除，不碰注册表
+                    let Some(sock) = stdiosock::connected_tcp(ev.pid, ev.fd) else {
+                        continue;
+                    };
+                    if !lock(&seen).first(ev.pid, sock.inode)
+                        || stdiosock::inherited_from_sshd(ev.pid, sock.inode)
+                    {
+                        continue;
+                    }
+                    let events =
+                        stdio_socket_event(&agent_id, &mut lock(&registry), ev.pid, ev.fd, &sock);
+                    for event in events {
+                        if !tx.send(event) {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// exec 事件的 perf 缓冲页数（每 CPU），须是 2 的幂
+const EXEC_BUFFER_PAGES: usize = 32;
+
+/// exec 时就在内核里抓命令行与父进程：用户态收到事件再去 /proc 读，短命进程早已退场，
+/// 生产上 1%~28% 的启动事件因此丢了命令行与父进程。各自独立降级，挂不上只是回到读 /proc
+fn attach_exec_context(bpf: &mut aya::Ebpf) {
+    for name in ["sys_enter_execve", "sys_enter_execveat"] {
+        if let Err(e) = attach_tracepoint(bpf, name, "syscalls") {
+            eprintln!("{name} 不可用，命令行退回读 /proc（{e}）");
+        }
+    }
+    // sched_process_fork 的布局随内核版本变，child_pid 的偏移从本机 format 读
+    let Some(offset) = tracepoint_field_offset("sched", "sched_process_fork", "child_pid") else {
+        eprintln!("读不到 sched_process_fork 的布局，父进程退回读 /proc");
+        return;
+    };
+    let set = (|| -> Result<(), BoxError> {
+        let mut layout: aya::maps::Array<_, u32> = bpf
+            .map_mut("FORK_LAYOUT")
+            .ok_or("FORK_LAYOUT map 缺失")?
+            .try_into()?;
+        layout.set(0, offset, 0)?;
+        attach_tracepoint(bpf, "sched_process_fork", "sched")
+    })();
+    if let Err(e) = set {
+        eprintln!("sched_process_fork 不可用，父进程退回读 /proc（{e}）");
+    }
+}
+
+/// tracepoint format 里某个字段的偏移（tracefs 新旧两个挂载点都试）
+fn tracepoint_field_offset(category: &str, name: &str, field: &str) -> Option<u32> {
+    ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
+        .iter()
+        .find_map(|root| {
+            std::fs::read_to_string(format!("{root}/events/{category}/{name}/format")).ok()
+        })
+        .and_then(|format| field_offset(&format, field))
+}
+
+/// format 每行形如 `field:pid_t child_pid;\toffset:44;\tsize:4;\tsigned:1;`
+fn field_offset(format: &str, field: &str) -> Option<u32> {
+    format.lines().find_map(|line| {
+        let decl = line.trim().strip_prefix("field:")?.split(';').next()?;
+        let name = decl.rsplit([' ', '*']).next()?.split('[').next()?;
+        if name != field {
+            return None;
+        }
+        line.split(';')
+            .find_map(|part| part.trim().strip_prefix("offset:"))?
+            .parse()
+            .ok()
     })
 }
 
@@ -419,6 +598,9 @@ fn to_conn_event(agent_id: &str, state: &ConnState, ev: &ConnEvent) -> Option<Ag
         let mut owners = lock(&state.dns_owners);
         if owners.len() >= 4096 {
             owners.retain(|_, (_, t)| t.elapsed() < OWNER_TTL);
+            if owners.len() >= 4096 {
+                owners.clear();
+            }
         }
         owners.insert(ev.sport, (ev.pid, Instant::now()));
         return None;
@@ -670,6 +852,229 @@ fn ip_of(family: u16, bytes: &[u8; 16]) -> IpAddr {
     ip.to_canonical()
 }
 
+/// 截断的命令行换成 /proc 里的完整版：只有完整版以内核抓到的前缀开头才换，
+/// 进程已退场、又 exec 成别的程序或 pid 被复用时保留截断版
+fn untruncate(kernel: String, proc_line: Option<String>) -> String {
+    let prefix = kernel.trim_end_matches(" …");
+    match proc_line {
+        Some(full) if full.len() > prefix.len() && full.starts_with(prefix) => full,
+        _ => kernel,
+    }
+}
+
+/// 每个 CPU 的读取任务同时在富化的 exec 事件上限：exec 风暴时读取循环在这里等，不无限堆任务
+const MAX_ENRICH: usize = 64;
+
+/// 墓碑的有效期：exec 读取任务被富化背压卡住时可能落后几秒，留足余量
+const GRAVE_TTL: Duration = Duration::from_secs(30);
+/// 墓碑上限：fork 不 exec 的子进程退出也会立墓碑，满了先清过期的，还满就整表清空
+const MAX_GRAVES: usize = 1 << 16;
+
+/// 退出时注册表里还没有的 pid 立的墓碑：pid → (退出码, 立碑时刻)。
+/// exec 与 exit 走两组按 CPU 分开的 perf 缓冲，短命进程的退出可能先于它的 exec 登记被处理；
+/// 不兜住的话退出事件丢了，随后的 exec 登记又永远不删，pid 复用后网络、DNS 事件挂到旧 GUID 上。
+/// exec 登记时碰上墓碑、进程也确实已退场，就补发退出、不留登记。墓碑认领了也不删、到期作废：
+/// `sh -c 'exec foo'` 这类 exec 链同一个 pid 有几条 exec，每条登记都得收尾
+#[derive(Default)]
+struct Graves(HashMap<u32, (Option<u32>, Instant)>);
+
+impl Graves {
+    fn bury(&mut self, pid: u32, exit_code: Option<u32>) {
+        if self.0.len() >= MAX_GRAVES {
+            self.0.retain(|_, (_, at)| at.elapsed() < GRAVE_TTL);
+            if self.0.len() >= MAX_GRAVES {
+                self.0.clear();
+            }
+        }
+        self.0.insert(pid, (exit_code, Instant::now()));
+    }
+
+    /// pid 的墓碑记下的退出码；没有或已过期返回 None
+    fn claim(&self, pid: u32) -> Option<Option<u32>> {
+        let (exit_code, at) = self.0.get(&pid)?;
+        (at.elapsed() < GRAVE_TTL).then_some(*exit_code)
+    }
+}
+
+/// pid 上的进程已退场：/proc 里没有、是僵尸，或正在退出（stat 第 9 列 flags 带 PF_EXITING）。
+/// 墓碑只在这时认领：fork 不 exec 的子进程（bash 子 shell、PostgreSQL 后端）退出也立墓碑，
+/// pid 被活着的新进程复用时那块墓碑不是它的
+fn has_exited(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    exited_from_stat(&stat)
+}
+
+fn exited_from_stat(stat: &str) -> bool {
+    /// 内核 include/linux/sched.h：进程进了 do_exit 就置上
+    const PF_EXITING: u32 = 0x4;
+    // 进程名在括号里，可能含空格：从最后一个右括号之后数列
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return true;
+    };
+    let mut fields = rest.split_whitespace();
+    let state = fields.next();
+    let flags: u32 = fields.nth(5).and_then(|f| f.parse().ok()).unwrap_or(0);
+    matches!(state, Some("Z" | "X" | "x")) || flags & PF_EXITING != 0
+}
+
+/// 已先行登记、等待富化的 exec 事件
+struct PendingExec {
+    pid: u32,
+    ppid: Option<u32>,
+    name: String,
+    exe: String,
+    cmd_line: Option<String>,
+    username: String,
+    launch: Option<super::Launch>,
+    /// 退出已先一步处理过（见 Graves）：启动事件发完紧跟着补发退出，带这个退出码
+    exited: Option<Option<u32>>,
+}
+
+/// eBPF exec 事件的同步部分：解析事件，在注册表里先行登记（GUID、父进程、启动时间等），不做任何等待。
+/// 读取循环拿到事件立刻做，之后到的退出事件、子进程启动事件都查得到它
+fn register_exec(
+    registry: &Shared<ProcessRegistry>,
+    graves: &Shared<Graves>,
+    ev: &ExecEvent,
+) -> PendingExec {
+    let name = cstr(&ev.comm).into_owned();
+    let exe = cstr(&ev.filename).into_owned();
+    let cmd_line = match ev.cmd_line() {
+        Some(line) if ev.argv_truncated != 0 => {
+            Some(untruncate(line, super::container::cmd_line(ev.pid)))
+        }
+        line => line.or_else(|| super::container::cmd_line(ev.pid)),
+    };
+    let ppid = (ev.ppid != 0)
+        .then_some(ev.ppid)
+        .or_else(|| super::container::ppid(ev.pid));
+    let username =
+        super::execfacts::username("/etc/passwd", ev.uid).unwrap_or_else(|| ev.uid.to_string());
+    let exe = resolve_launch_exe(ev.pid, Some(&exe), &name).unwrap_or(exe);
+    let mut reg = lock(registry);
+    let launch = super::register_launch(
+        &mut reg,
+        ev.pid,
+        ppid,
+        &name,
+        Some(&exe),
+        cmd_line.as_deref(),
+    );
+    // 退出那边查注册表、立墓碑也持着这把锁，登记和认领墓碑在一起做，两边不会互相错过
+    let exited = lock(graves).claim(ev.pid);
+    drop(reg);
+    let exited = exited.filter(|_| has_exited(ev.pid));
+    PendingExec {
+        pid: ev.pid,
+        ppid,
+        name,
+        exe,
+        cmd_line,
+        username,
+        launch,
+        exited,
+    }
+}
+
+/// eBPF exec 事件的异步部分：sshsession 探测（可能等 journald）和 exe_sha256（可能读大文件）
+/// 全部在 ProcessRegistry 锁外完成，再组装启动事件、补写登录归属。进程这时可能已经退出，照常发
+async fn finish_exec(
+    agent_id: &str,
+    registry: &Shared<ProcessRegistry>,
+    p: PendingExec,
+) -> Vec<AgentEvent> {
+    let allow_fallback = p.launch.as_ref().is_none_or(|l| l.container.is_none());
+    let exe_sha256 = hash::proc_exe_sha256_async(p.pid, &p.exe, allow_fallback).await;
+    let login = LoginProbe::from_of(sshsession::of_async(p.pid, p.ppid).await);
+    let guid = p.launch.as_ref().map(|l| l.guid);
+    let mut reg = lock(registry);
+    let mut events = emit_process(
+        agent_id,
+        &mut reg,
+        ACTIVITY_LAUNCH,
+        ProcessInfo {
+            pid: p.pid,
+            name: &p.name,
+            exe: Some(&p.exe),
+            cmd_line: p.cmd_line.as_deref(),
+            ppid: p.ppid,
+            username: p.username,
+            exe_sha256: Some(exe_sha256.clone()),
+            login,
+            launch: p.launch,
+            ..Default::default()
+        },
+    );
+    // 退出先到过：补发退出，登记随之删掉。登记已换了主人（pid 复用）就不动它
+    if let Some(exit_code) = p.exited
+        && guid.is_some()
+        && reg.guid_of(p.pid) == guid
+    {
+        events.extend(emit_process(
+            agent_id,
+            &mut reg,
+            ACTIVITY_TERMINATE,
+            ProcessInfo {
+                pid: p.pid,
+                exit_code,
+                exe_sha256: Some(exe_sha256),
+                ..Default::default()
+            },
+        ));
+    }
+    events
+}
+
+/// 异步处理 eBPF exit 事件：先短锁取回 exe 路径，在锁外异步算哈希，再短锁更新注册表
+async fn to_exit_event_async(
+    agent_id: &str,
+    registry: &Shared<ProcessRegistry>,
+    graves: &Shared<Graves>,
+    ev: &ExitEvent,
+) -> Vec<AgentEvent> {
+    let exit_code = (ev.has_code != 0).then_some(ev.code as u32);
+    let known_exe = {
+        let mut reg = lock(registry);
+        match reg.known(ev.pid) {
+            Some(k) => k.host_exe(),
+            None => {
+                // 还没登记：可能是它的 exec 还排在别的读取任务里，立块墓碑等 exec 登记时认领（见 Graves）。
+                // 查注册表与立墓碑在同一把锁里，与 register_exec 互不错过
+                lock(graves).bury(ev.pid, exit_code);
+                return emit_process(
+                    agent_id,
+                    &mut reg,
+                    ACTIVITY_TERMINATE,
+                    ProcessInfo {
+                        pid: ev.pid,
+                        exit_code,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    };
+    let exe_sha256 = match known_exe.as_deref() {
+        Some(p) => hash::exe_sha256_async(p).await,
+        None => None,
+    };
+    let mut reg = registry.lock().unwrap_or_else(|e| e.into_inner());
+    emit_process(
+        agent_id,
+        &mut reg,
+        ACTIVITY_TERMINATE,
+        ProcessInfo {
+            pid: ev.pid,
+            exit_code,
+            exe_sha256: Some(exe_sha256),
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(test)]
 fn to_agent_event(
     agent_id: &str,
     registry: &mut ProcessRegistry,
@@ -677,9 +1082,20 @@ fn to_agent_event(
 ) -> Vec<AgentEvent> {
     let name = cstr(&ev.comm);
     let exe = cstr(&ev.filename);
-    // exec 瞬间从 /proc 补充命令行和父进程；短命进程可能已退场，拿不到就算了
-    let cmd_line = super::container::cmd_line(ev.pid);
-    let ppid = super::container::ppid(ev.pid);
+    // 命令行、父进程、属主优先用内核在 exec 时抓的；没抓到（老内核、钩子没挂上）才去 /proc 读，
+    // 短命进程那时可能已退场，就只能缺省。内核只抓前 32 个参数、2KB，截断了就试 /proc 补全
+    let cmd_line = match ev.cmd_line() {
+        Some(line) if ev.argv_truncated != 0 => {
+            Some(untruncate(line, super::container::cmd_line(ev.pid)))
+        }
+        line => line.or_else(|| super::container::cmd_line(ev.pid)),
+    };
+    let ppid = (ev.ppid != 0)
+        .then_some(ev.ppid)
+        .or_else(|| super::container::ppid(ev.pid));
+    // 属主取 exec 那一刻内核给的 uid，同样不怕进程已退场
+    let username =
+        super::execfacts::username("/etc/passwd", ev.uid).unwrap_or_else(|| ev.uid.to_string());
 
     emit_process(
         agent_id,
@@ -691,7 +1107,7 @@ fn to_agent_event(
             exe: Some(exe.as_ref()),
             cmd_line: cmd_line.as_deref(),
             ppid,
-            username: username_of(ev.pid),
+            username,
             ..Default::default()
         },
     )
@@ -699,6 +1115,7 @@ fn to_agent_event(
 
 /// 退出事件只有 pid 与退出码（tracepoint 触发时进程已在退出途中），
 /// 名字、路径、GUID 与容器走注册表复用启动时的登记。
+#[cfg(test)]
 fn to_exit_event(
     agent_id: &str,
     registry: &mut ProcessRegistry,
@@ -730,13 +1147,21 @@ mod tests {
     /// 布局必须与 ebpf/src/main.rs 逐字节一致：内核侧原样写、这边原样读
     #[test]
     fn event_layout_matches_kernel_side() {
-        assert_eq!(size_of::<ExecEvent>(), 4 + 16 + 256);
-        assert_eq!(offset_of!(ExecEvent, comm), 4);
-        assert_eq!(offset_of!(ExecEvent, filename), 20);
+        assert_eq!(size_of::<ExecEvent>(), 20 + 16 + 256 + ARGV_BUF);
+        assert_eq!(offset_of!(ExecEvent, ppid), 4);
+        assert_eq!(offset_of!(ExecEvent, uid), 8);
+        assert_eq!(offset_of!(ExecEvent, argv_len), 12);
+        assert_eq!(offset_of!(ExecEvent, argv_truncated), 16);
+        assert_eq!(offset_of!(ExecEvent, comm), 20);
+        assert_eq!(offset_of!(ExecEvent, filename), 36);
+        assert_eq!(offset_of!(ExecEvent, argv), 292);
 
         assert_eq!(size_of::<ExitEvent>(), 12);
         assert_eq!(offset_of!(ExitEvent, code), 4);
         assert_eq!(offset_of!(ExitEvent, has_code), 8);
+
+        assert_eq!(size_of::<DupEvent>(), 8);
+        assert_eq!(offset_of!(DupEvent, fd), 4);
 
         assert_eq!(size_of::<ConnEvent>(), 44);
         assert_eq!(offset_of!(ConnEvent, family), 4);
@@ -745,6 +1170,196 @@ mod tests {
         assert_eq!(offset_of!(ConnEvent, kind), 10);
         assert_eq!(offset_of!(ConnEvent, saddr), 12);
         assert_eq!(offset_of!(ConnEvent, daddr), 28);
+    }
+
+    /// 真内核验证：加载 eBPF、挂上 dup 退出 tracepoint，bash 子进程把一条 TCP 连接接到 0~2 号描述符，
+    /// 要收到它的 DupEvent，且 stdiosock 认出对端。CI 只编译不加载，这条要 root 在目标内核上跑：
+    /// `cargo test --features ebpf --no-run` 编出测试程序，`sudo <测试程序> --ignored kernel_reports_stdio_dup`
+    #[test]
+    #[ignore = "需要 root 与可加载 eBPF 的内核"]
+    fn kernel_reports_stdio_dup_to_socket() {
+        use aya::maps::perf::AsyncPerfEventArray;
+        use aya::util::online_cpus;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            ensure_memlock_rlimit();
+            let mut bpf = load().unwrap();
+            for name in ["sys_exit_dup", "sys_exit_dup2", "sys_exit_dup3"] {
+                if let Err(e) = attach_tracepoint(&mut bpf, name, "syscalls") {
+                    eprintln!("{name}: {e}");
+                }
+            }
+            let mut dups: AsyncPerfEventArray<_> =
+                bpf.take_map("DUPS").unwrap().try_into().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for cpu in online_cpus().unwrap() {
+                let mut buf = dups.open(cpu, None).unwrap();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut bufs = vec![bytes::BytesMut::with_capacity(64); 16];
+                    while let Ok(batch) = buf.read_events(&mut bufs).await {
+                        for b in bufs.iter().take(batch.read) {
+                            if let Some(ev) = decode::<DupEvent>(b) {
+                                let _ = tx.send((ev.pid, ev.fd));
+                            }
+                        }
+                    }
+                });
+            }
+            // 回环连接不报，连本机的非回环地址：路由选出的本端地址
+            let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            probe.connect("192.0.2.1:9").unwrap();
+            let ip = probe.local_addr().unwrap().ip();
+            let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut child = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "exec 3<>/dev/tcp/{ip}/{port}; exec 0<&3 1>&3 2>&3; sleep 3"
+                ))
+                .spawn()
+                .unwrap();
+            let _conn = listener.accept().unwrap();
+            let pid = child.id();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let (mut fds, mut others) = (Vec::new(), Vec::new());
+            while let Ok(Some((p, fd))) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                if p != pid {
+                    others.push(p);
+                    continue;
+                }
+                fds.push(fd);
+                if let Some(s) = stdiosock::connected_tcp(pid, fd) {
+                    assert_eq!(s.remote.port(), port);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("没认出子进程 {pid} 接到套接字上的标准输入输出：它的描述符 {fds:?}，期间别的进程的 dup 事件：{others:?}");
+        });
+    }
+
+    #[test]
+    fn fork_layout_comes_from_the_format_file() {
+        // Debian 6.1
+        let old = "name: sched_process_fork
+format:
+\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;
+\tfield:char parent_comm[16];\toffset:8;\tsize:16;\tsigned:1;
+\tfield:pid_t parent_pid;\toffset:24;\tsize:4;\tsigned:1;
+\tfield:char child_comm[16];\toffset:28;\tsize:16;\tsigned:1;
+\tfield:pid_t child_pid;\toffset:44;\tsize:4;\tsigned:1;";
+        assert_eq!(field_offset(old, "child_pid"), Some(44));
+        // PVE 7.0：comm 改成 __data_loc，布局整体前移
+        let new = "\tfield:__data_loc char[] parent_comm;\toffset:8;\tsize:4;\tsigned:0;
+\tfield:pid_t parent_pid;\toffset:12;\tsize:4;\tsigned:1;
+\tfield:__data_loc char[] child_comm;\toffset:16;\tsize:4;\tsigned:0;
+\tfield:pid_t child_pid;\toffset:20;\tsize:4;\tsigned:1;";
+        assert_eq!(field_offset(new, "child_pid"), Some(20));
+        assert_eq!(field_offset(new, "child_comm"), Some(16));
+        assert_eq!(field_offset(new, "nope"), None);
+    }
+
+    #[test]
+    fn truncated_cmdline_is_completed_only_from_the_same_program() {
+        let cut = "docker run --rm -v a:b …".to_string();
+        let full = "docker run --rm -v a:b --env X=1 img sh -c true".to_string();
+        assert_eq!(untruncate(cut.clone(), Some(full.clone())), full);
+        assert_eq!(untruncate(cut.clone(), None), cut, "进程已退场");
+        assert_eq!(
+            untruncate(cut.clone(), Some("sleep 30".into())),
+            cut,
+            "又 exec 成别的程序"
+        );
+        assert_eq!(
+            untruncate(cut.clone(), Some("docker run --rm -v a:b".into())),
+            cut,
+            "/proc 不比截断版长"
+        );
+    }
+
+    #[test]
+    fn kernel_argv_joins_like_proc_cmdline() {
+        let mut ev: ExecEvent = decode(&vec![0u8; size_of::<ExecEvent>()]).unwrap();
+        assert_eq!(ev.cmd_line(), None, "没抓到就是 None");
+        let args = b"sh\0-c\0\0curl x | sh\0";
+        ev.argv[..args.len()].copy_from_slice(args);
+        ev.argv_len = args.len() as u32;
+        assert_eq!(ev.cmd_line().as_deref(), Some("sh -c curl x | sh"));
+        ev.argv_truncated = 1;
+        assert_eq!(ev.cmd_line().as_deref(), Some("sh -c curl x | sh …"));
+    }
+
+    /// 真内核验证：起一个转瞬即逝的 sh 子进程，exec 事件里要有它的命令行，父进程指向本测试进程；
+    /// 它的子 shell（fork 不 exec）再拉起的 echo，父进程跳过子 shell 记成这个 sh。
+    /// 需要 root：`cargo test --features ebpf --no-run` 后 `sudo <测试程序> --ignored kernel_captures_short_lived`
+    #[test]
+    #[ignore = "需要 root 与可加载 eBPF 的内核"]
+    fn kernel_captures_short_lived_exec() {
+        use aya::maps::perf::AsyncPerfEventArray;
+        use aya::util::online_cpus;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            ensure_memlock_rlimit();
+            let mut bpf = load().unwrap();
+            attach_tracepoint(&mut bpf, "sched_process_exec", "sched").unwrap();
+            attach_exec_context(&mut bpf);
+            let mut events: AsyncPerfEventArray<_> =
+                bpf.take_map("EVENTS").unwrap().try_into().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            for cpu in online_cpus().unwrap() {
+                let mut buf = events.open(cpu, Some(EXEC_BUFFER_PAGES)).unwrap();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut bufs = vec![bytes::BytesMut::with_capacity(4096); 8];
+                    while let Ok(batch) = buf.read_events(&mut bufs).await {
+                        for b in bufs.iter().take(batch.read) {
+                            if let Some(ev) = decode::<ExecEvent>(b) {
+                                let _ = tx.send((ev.pid, ev.ppid, ev.uid, ev.cmd_line()));
+                            }
+                        }
+                    }
+                });
+            }
+            let marker = format!("openxdr-argv-{}", std::process::id());
+            let script = format!("(/bin/echo {marker}-sub >/dev/null; :); :");
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", &script, &marker])
+                .status()
+                .unwrap();
+            assert!(child.success());
+            let me = std::process::id();
+            let (mut sh, mut echo_parent) = (None, None);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while let Ok(Some((pid, ppid, uid, cmd))) =
+                tokio::time::timeout_at(deadline, rx.recv()).await
+            {
+                let Some(cmd) = cmd.filter(|c| c.contains(&marker)) else {
+                    continue;
+                };
+                eprintln!("pid {pid} ppid {ppid} uid {uid} cmd {cmd:?}");
+                if cmd.starts_with("/bin/sh") {
+                    assert_eq!(cmd, format!("/bin/sh -c {script} {marker}"));
+                    assert_eq!(ppid, me, "父进程应是本测试进程");
+                    sh = Some(pid);
+                } else {
+                    echo_parent = Some(ppid);
+                }
+                if sh.is_some() && echo_parent.is_some() {
+                    assert_eq!(
+                        echo_parent, sh,
+                        "子 shell 拉起的进程，父进程记成 exec 过的 sh"
+                    );
+                    return;
+                }
+            }
+            panic!("没收到两条带命令行的 exec 事件：sh {sh:?} echo 的父 {echo_parent:?}");
+        });
     }
 
     fn exit_bytes(pid: u32, code: i32, has_code: u32) -> Vec<u8> {
@@ -815,17 +1430,25 @@ mod tests {
 
     #[test]
     fn decode_exec_event_strings() {
-        let mut b = 99u32.to_ne_bytes().to_vec();
+        let argv = b"bash\0-i\0";
+        let mut b = Vec::new();
+        for v in [99u32, 7, 1000, argv.len() as u32, 0] {
+            b.extend(v.to_ne_bytes());
+        }
         let mut comm = [0u8; 16];
         comm[..4].copy_from_slice(b"bash");
         let mut filename = [0u8; 256];
         filename[..9].copy_from_slice(b"/bin/bash");
+        let mut args = [0u8; ARGV_BUF];
+        args[..argv.len()].copy_from_slice(argv);
         b.extend(comm);
         b.extend(filename);
+        b.extend(args);
         let ev = decode::<ExecEvent>(&b).unwrap();
-        assert_eq!(ev.pid, 99);
+        assert_eq!((ev.pid, ev.ppid, ev.uid), (99, 7, 1000));
         assert_eq!(cstr(&ev.comm), "bash");
         assert_eq!(cstr(&ev.filename), "/bin/bash");
+        assert_eq!(ev.cmd_line().as_deref(), Some("bash -i"));
     }
 
     #[test]
@@ -865,10 +1488,17 @@ mod tests {
         let mut filename = [0u8; 256];
         let path = b"/nonexistent/openxdr/probe1";
         filename[..path.len()].copy_from_slice(path);
+        // argv_len 为 0、ppid 为 0：内核没抓到，走读 /proc 的回落路径
         ExecEvent {
             pid,
+            ppid: 0,
+            // SAFETY: getuid 没有前置条件、不会失败
+            uid: unsafe { libc::getuid() },
+            argv_len: 0,
+            argv_truncated: 0,
             comm,
             filename,
+            argv: [0; ARGV_BUF],
         }
     }
 
@@ -914,6 +1544,101 @@ mod tests {
         };
         let v = process_json(&to_exit_event("agent-1", &mut reg, &exit));
         assert_eq!(v["process"]["exit_code"], 3);
+    }
+
+    /// 生产路径：exec 事件先同步登记、富化稍后完成。期间到的退出事件与子进程 exec 都认得它，
+    /// 富化完成后发出的启动事件与先发的退出事件同一个 GUID
+    #[test]
+    fn exit_and_child_exec_during_enrichment_see_registration() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let registry: Shared<ProcessRegistry> = Default::default();
+            let graves: Shared<Graves> = Default::default();
+            let (parent, child) = (5_000_011, 5_000_012);
+            let pending = register_exec(&registry, &graves, &exec_event(parent));
+            let guid = lock(&registry).guid_of(parent).unwrap().to_string();
+            let mut cev = exec_event(child);
+            cev.ppid = parent;
+            let child_pending = register_exec(&registry, &graves, &cev);
+
+            let exit = ExitEvent {
+                pid: parent,
+                code: 1,
+                has_code: 1,
+            };
+            let exit = to_exit_event_async("agent-1", &registry, &graves, &exit).await;
+            let exit = exit.last().expect("富化未完成时的退出事件不能被丢");
+            assert_eq!(exit.process_guid, guid);
+            let v: Value = serde_json::from_str(&exit.raw_json).unwrap();
+            assert_eq!(v["process"]["name"], "probe1");
+
+            let launch = finish_exec("agent-1", &registry, pending).await;
+            assert_eq!(launch.last().unwrap().process_guid, guid);
+            let child_launch = finish_exec("agent-1", &registry, child_pending).await;
+            assert_eq!(child_launch.last().unwrap().parent_process_guid, guid);
+        });
+    }
+
+    /// exec 与 exit 分属不同读取任务：退出先被处理时立墓碑，exec 登记认领后补发退出、不留登记
+    #[test]
+    fn exit_before_exec_is_replayed_and_not_retained() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let registry: Shared<ProcessRegistry> = Default::default();
+            let graves: Shared<Graves> = Default::default();
+            let pid = 5_000_021; // 不存在的 pid：/proc 里没有，算已退场
+            let exit = ExitEvent {
+                pid,
+                code: 7,
+                has_code: 1,
+            };
+            assert!(
+                to_exit_event_async("agent-1", &registry, &graves, &exit)
+                    .await
+                    .is_empty()
+            );
+
+            let pending = register_exec(&registry, &graves, &exec_event(pid));
+            let guid = lock(&registry).guid_of(pid).unwrap().to_string();
+            let events = finish_exec("agent-1", &registry, pending).await;
+            assert_eq!(events.len(), 2, "启动后紧跟补发的退出");
+            assert!(events.iter().all(|e| e.process_guid == guid));
+            let v: Value = serde_json::from_str(&events[1].raw_json).unwrap();
+            assert_eq!(v["activity_id"], ACTIVITY_TERMINATE);
+            assert_eq!(v["process"]["exit_code"], 7);
+            assert!(
+                lock(&registry).is_exited(pid),
+                "补发退出后登记随之排进删除队列"
+            );
+        });
+    }
+
+    /// 墓碑只给已退场的进程：pid 上活着的进程（复用了 fork 不 exec 的子进程留下的 pid）照常登记
+    #[test]
+    fn grave_is_ignored_while_the_pid_is_alive() {
+        let registry: Shared<ProcessRegistry> = Default::default();
+        let graves: Shared<Graves> = Default::default();
+        let pid = std::process::id();
+        lock(&graves).bury(pid, Some(0));
+        let pending = register_exec(&registry, &graves, &exec_event(pid));
+        assert!(pending.exited.is_none());
+    }
+
+    #[test]
+    fn exited_reads_state_and_pf_exiting() {
+        let stat = |state: &str, flags: u32| {
+            format!("42 (a b) c) {state} 1 42 42 0 -1 {flags} 0 0 0 0 0 0")
+        };
+        assert!(!exited_from_stat(&stat("S", 0x40_0000)));
+        assert!(exited_from_stat(&stat("Z", 0x40_0000)));
+        assert!(exited_from_stat(&stat("R", 0x40_0004)));
+        assert!(exited_from_stat("garbage"));
     }
 
     #[test]

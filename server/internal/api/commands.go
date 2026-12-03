@@ -12,6 +12,7 @@ import (
 	"openxdr/server/ent"
 	entalert "openxdr/server/ent/alert"
 	entcommand "openxdr/server/ent/command"
+	entincident "openxdr/server/ent/incident"
 	"openxdr/server/internal/audit"
 	"openxdr/server/internal/auth"
 	"openxdr/server/internal/commandgate"
@@ -105,7 +106,7 @@ func mapCommands(api *http.ServeMux, db *ent.Client, rules sigma.Catalog, hub *r
 			return
 		}
 		if _, ok := response.Kinds[body.Kind]; !ok {
-			http.Error(w, "kind 必须是 kill_process / isolate_host / unisolate_host / exec / block_network / unblock_network / quarantine_file / restore_file / disable_account / enable_account / isolate_container / unisolate_container", http.StatusBadRequest)
+			http.Error(w, "kind 必须是 kill_process / isolate_host / unisolate_host / exec / block_network / unblock_network / quarantine_file / restore_file / disable_account / enable_account / isolate_container / unisolate_container / block_execution / unblock_execution", http.StatusBadRequest)
 			return
 		}
 		target := ""
@@ -124,6 +125,23 @@ func mapCommands(api *http.ServeMux, db *ent.Client, rules sigma.Catalog, hub *r
 		// 处置要在目标主机所在组里有 analyst
 		if !assetInScope(w, r, db, body.AssetID, "analyst") {
 			return
+		}
+		// 挂到 incident 上的处置：incident 也要有 analyst，且它有告警落在这台资产上，
+		// 与事件详情取下发主机的口径一致，免得把指令挂到无关或别组的 incident 上
+		if body.IncidentID != nil {
+			if !incidentVisible(w, r, db, *body.IncidentID, "analyst") {
+				return
+			}
+			ok, err := db.Incident.Query().Where(entincident.IDEQ(*body.IncidentID),
+				entincident.HasAlertsWith(entalert.AssetIDEQ(body.AssetID))).Exist(r.Context())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if !ok {
+				http.Error(w, "incident 不存在或与该资产无关", http.StatusBadRequest)
+				return
+			}
 		}
 		req := response.Request{
 			AssetID:     body.AssetID,

@@ -10,7 +10,10 @@ use crate::pb::{Command, CommandKind, CommandResult, command_result::Status};
 mod account;
 mod container;
 mod exec;
-mod netblock;
+mod execblock;
+#[cfg(all(target_os = "linux", feature = "execblock"))]
+pub(crate) mod execblock_linux;
+pub mod netblock;
 mod process;
 mod quarantine;
 pub mod signed;
@@ -87,11 +90,34 @@ pub(crate) fn powershell(script: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// 本机当前是否处于主机隔离（查的是内核里的规则本身，不是内存里的记录：agent 重启后照样说得准）
+pub fn host_isolated() -> bool {
+    isolate::active()
+}
+
+/// 开机后恢复主机隔离：Linux 的 nft 表重启即丢；Windows 防火墙规则本身持久，无需恢复。agent 启动时调用一次
+pub fn restore_isolation() {
+    #[cfg(target_os = "linux")]
+    if let Some(msg) = isolate::restore() {
+        eprintln!("{msg}");
+    }
+}
+
 pub async fn execute(agent_id: &str, cmd: &Command) -> CommandResult {
     let outcome = match cmd.kind() {
         CommandKind::KillProcess => process::kill(cmd),
-        CommandKind::IsolateHost => isolate::isolate(cmd),
-        CommandKind::UnisolateHost => isolate::unisolate(cmd),
+        CommandKind::IsolateHost => {
+            let c = cmd.clone();
+            tokio::task::spawn_blocking(move || isolate::isolate(&c))
+                .await
+                .unwrap_or_else(|e| Outcome::failed(format!("隔离任务异常退出: {e}")))
+        }
+        CommandKind::UnisolateHost => {
+            let c = cmd.clone();
+            tokio::task::spawn_blocking(move || isolate::unisolate(&c))
+                .await
+                .unwrap_or_else(|e| Outcome::failed(format!("解除隔离任务异常退出: {e}")))
+        }
         CommandKind::Exec => exec::run(cmd).await,
         CommandKind::BlockNetwork => netblock::block(cmd),
         CommandKind::UnblockNetwork => netblock::unblock(cmd),
@@ -101,6 +127,8 @@ pub async fn execute(agent_id: &str, cmd: &Command) -> CommandResult {
         CommandKind::EnableAccount => account::enable(cmd),
         CommandKind::IsolateContainer => container::isolate(cmd),
         CommandKind::UnisolateContainer => container::unisolate(cmd),
+        CommandKind::BlockExecution => execblock::block(cmd),
+        CommandKind::UnblockExecution => execblock::unblock(cmd),
         CommandKind::Unspecified => Outcome::failed("未指定动作"),
     };
 

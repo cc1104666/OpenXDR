@@ -38,18 +38,29 @@ func AgentDist(dir string) *Dist {
 	}}
 }
 
-// SensorDist sensor 安装包，只有 Linux。
+// SensorDist sensor 安装包。Windows 版靠系统自带的 Packet Monitor 实时 API，只有 x64。
 func SensorDist(dir string) *Dist {
 	return &Dist{Dir: dir, Files: map[string]string{
-		"linux-amd64": "openxdr-sensor-linux-amd64",
-		"linux-arm64": "openxdr-sensor-linux-arm64",
+		"linux-amd64":   "openxdr-sensor-linux-amd64",
+		"linux-arm64":   "openxdr-sensor-linux-arm64",
+		"windows-amd64": "openxdr-sensor-windows-amd64.exe",
 	}}
 }
 
-// Dists 同一个分发目录里的两类安装包。
-type Dists struct{ Agent, Sensor *Dist }
+// TrayDist 受管主机上的托盘程序（只显示防护状态），安装脚本顺带装上；不随 agent 自动升级，
+// 状态协议只增不改，旧托盘读新 agent 照样能用。
+func TrayDist(dir string) *Dist {
+	return &Dist{Dir: dir, Files: map[string]string{
+		"linux-amd64":   "openxdr-tray-linux-amd64",
+		"linux-arm64":   "openxdr-tray-linux-arm64",
+		"windows-amd64": "openxdr-tray-windows-amd64.exe",
+	}}
+}
 
-func NewDists(dir string) Dists { return Dists{AgentDist(dir), SensorDist(dir)} }
+// Dists 同一个分发目录里的三类安装包。
+type Dists struct{ Agent, Sensor, Tray *Dist }
+
+func NewDists(dir string) Dists { return Dists{AgentDist(dir), SensorDist(dir), TrayDist(dir)} }
 
 // arches Rust std::env::consts::ARCH 到分发平台后缀。
 var arches = map[string]string{"x86_64": "amd64", "aarch64": "arm64"}

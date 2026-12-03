@@ -4,7 +4,7 @@ services:
       context: ./deploy/ha/patroni
       args:
         PATRONI_VERSION: 4.1.4
-    restart: unless-stopped
+    restart: always
     network_mode: host
     # 不经环境变量传数据库口令：超级用户能 COPY ... FROM PROGRAM 以容器内 postgres 身份执行命令，
     # 环境变量会出现在 /proc/*/environ、docker inspect 和每个子进程里。初始化用的 openxdr 口令
@@ -28,7 +28,7 @@ services:
 
   nats:
     image: nats:2.11-alpine
-    restart: unless-stopped
+    restart: always
     network_mode: host
     command: [-c, /etc/nats/nats.conf]
     volumes:
@@ -38,7 +38,7 @@ services:
 
   haproxy:
     image: haproxy:3.2-alpine
-    restart: unless-stopped
+    restart: always
     network_mode: host
     volumes:
       - ./deploy/ha/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
@@ -50,7 +50,7 @@ services:
       dockerfile: server/Dockerfile
       args:
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
-    restart: unless-stopped
+    restart: always
     network_mode: host
     depends_on:
       patroni:
@@ -65,10 +65,14 @@ services:
       HTTP_ADDR: :18080
       GRPC_ADDR: :18081
       SYSLOG_ADDR: :5514
+      SYSLOG_TRUSTED_RELAYS: ${SYSLOG_TRUSTED_RELAYS:-}
       QUEUE_SHARDS: ${QUEUE_SHARDS:-32}
       QUEUE_BATCH_SIZE: ${QUEUE_BATCH_SIZE:-1}
       QUEUE_REPLICAS: 3
       LOG_FORMAT: json
+      THREATBOOK_API_KEY: ${THREATBOOK_API_KEY:-}
+      THREATBOOK_PER_MINUTE: ${THREATBOOK_PER_MINUTE:-5}
+      THREATBOOK_PER_DAY: ${THREATBOOK_PER_DAY:-100}
       RULES_PATH: /rules
       TEMPORAL_RULES_PATH: ${TEMPORAL_RULES_PATH:-}
       IDENTITY_SOURCES_JSON: ${IDENTITY_SOURCES_JSON:-}
@@ -83,17 +87,36 @@ services:
       # 自身监控：Patroni 动态配置被改就告警（server 用宿主机网络，读本机只读接口）
       SELFWATCH_PATRONI_URL: ${SELFWATCH_PATRONI_URL:-http://127.0.0.1:8008/config}
       # 自主响应，默认关闭；SCOPE=lab 只处置实验等级的来源
-      CONTAINMENT_ENABLED: ${CONTAINMENT_ENABLED:-false}
-      CONTAINMENT_SCOPE: ${CONTAINMENT_SCOPE:-lab}
-      ISOLATION_ALLOW: ${ISOLATION_ALLOW:-10.1.1.199:8081}
+      CONTAINMENT_ENABLED: ${CONTAINMENT_ENABLED:-}
+      CONTAINMENT_SCOPE: ${CONTAINMENT_SCOPE:-}
+      # 边界网关的主机名（逗号分隔）：公网地址的封锁在这些主机上一并执行，不配不启用
+      CONTAINMENT_EDGE_HOSTS: ${CONTAINMENT_EDGE_HOSTS:-}
+      # SSO（Authentik）：登录事件接入与爆破得手时停用账号，四项见 docs/deployment.md
+      AUTHENTIK_URL: ${AUTHENTIK_URL:-}
+      AUTHENTIK_RESPONSE_TOKEN: ${AUTHENTIK_RESPONSE_TOKEN:-}
+      AUTHENTIK_ASSET: ${AUTHENTIK_ASSET:-}
+      AUTHENTIK_PROTECTED: ${AUTHENTIK_PROTECTED:-}
+      # 夜间维护：窗口内逐台装安全更新、按需重启，见 docs/deployment.md
+      MAINTENANCE_WINDOW: ${MAINTENANCE_WINDOW:-}
+      MAINTENANCE_TZ: ${MAINTENANCE_TZ:-}
+      MAINTENANCE_EXCLUDE: ${MAINTENANCE_EXCLUDE:-}
+      # 夜间维护重启平台节点前，经 Patroni 接口把数据库主节点计划内切到另一台
+      PATRONI_RESTAPI_PASSWORD: ${PATRONI_RESTAPI_PASSWORD:-}
+      ISOLATION_ALLOW: ${ISOLATION_ALLOW:-10.0.0.199:8081}
       TLS_CA_FILE: /certs/ca.crt
       TLS_CERT_FILE: /certs/server.crt
       TLS_KEY_FILE: /certs/server.key
-      AI_BASE_URL: ${AI_BASE_URL:-http://10.1.1.180:80/v1}
+      AI_BASE_URL: ${AI_BASE_URL:-http://10.0.0.180:80/v1}
       AI_MODEL: ${AI_MODEL:-}
       AI_TEMPLATE_NO_THINKING: ${AI_TEMPLATE_NO_THINKING:-false}
       AI_API_KEY: ${AI_API_KEY:-}
       PI_MODEL: ${PI_MODEL:-}
+      # Pi 每次模型调用的输出上限；模型服务不接受这么大时调小
+      PI_MAX_OUTPUT_TOKENS: ${PI_MAX_OUTPUT_TOKENS:-32768}
+      # 模型的上下文窗口（token），0 用默认值；按模型服务的实际上限设置
+      PI_CONTEXT_WINDOW: ${PI_CONTEXT_WINDOW:-0}
+      # AI 写给人看的时间按此时区换算（证据一律是 UTC）
+      DISPLAY_TZ: ${DISPLAY_TZ:-Asia/Shanghai}
       # 每组近 24 小时 Pi 用量上限（输入加输出 token），0 不限
       PI_GROUP_DAILY_TOKENS: ${PI_GROUP_DAILY_TOKENS:-0}
       # 配置后 Pi 在独立沙箱主机的隔离容器里运行，见 docs/pi-backend.md#沙箱模式
@@ -108,11 +131,11 @@ services:
       WEBHOOK_FORMAT: ${WEBHOOK_FORMAT:-generic}
       # 控制台「添加主机」：agent 经 VIP 连 gRPC；CA 私钥放进 runtime/app-certs 并设
       # TLS_CA_KEY_FILE=/certs/ca.key 才能在线签发；agent 安装包放在 ./dist
-      ENROLL_GRPC_URL: ${ENROLL_GRPC_URL:-https://10.1.1.199:8081}
+      ENROLL_GRPC_URL: ${ENROLL_GRPC_URL:-https://10.0.0.199:8081}
       TLS_CA_KEY_FILE: ${TLS_CA_KEY_FILE:-}
       AGENT_DIST_DIR: /dist
-      # 采信 X-Forwarded-For 的上游：两节点的 haproxy 与网关 Caddy（xdr.internal.yuzhian.com.cn）
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.1.1.197,10.1.1.198,10.1.1.100}
+      # 采信 X-Forwarded-For 的上游：两节点的 haproxy 与网关 Caddy（xdr.example.internal）
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.197,10.0.0.198,10.0.0.100}
       # 文档中的登录凭据独立加密保存；HA 节点必须使用同一密钥
       HOST_CREDENTIAL_KEY: ${HOST_CREDENTIAL_KEY:-}
       ENROLL_PUBLIC_URL: ${ENROLL_PUBLIC_URL:-}
@@ -130,7 +153,7 @@ services:
     build: ./deploy/ha/keepalived
     tmpfs:
       - /run/keepalived
-    restart: unless-stopped
+    restart: always
     network_mode: host
     cap_add: [NET_ADMIN, NET_BROADCAST, NET_RAW]
     depends_on: [haproxy, server]
@@ -142,7 +165,7 @@ services:
       context: ./web
       args:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
-    restart: unless-stopped
+    restart: always
     depends_on: [haproxy]
     ports:
       - 5173:80
@@ -151,14 +174,14 @@ services:
 
   nats-exporter:
     image: natsio/prometheus-nats-exporter:0.17.3
-    restart: unless-stopped
+    restart: always
     network_mode: host
     depends_on: [nats]
     command: [-varz, -jsz=all, http://127.0.0.1:8222]
 
   prometheus:
     image: prom/prometheus:v3.7.3
-    restart: unless-stopped
+    restart: always
     network_mode: host
     volumes:
       - ./deploy/ha/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -168,7 +191,7 @@ services:
 
   grafana:
     image: grafana/grafana:12.2.1
-    restart: unless-stopped
+    restart: always
     network_mode: host
     depends_on: [prometheus]
     environment:

@@ -17,6 +17,8 @@ mod liveness;
 mod periodic;
 mod poll;
 mod registry;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod sshkeys;
 #[cfg(any(target_os = "windows", test))]
 mod windows_evidence;
 
@@ -33,6 +35,12 @@ mod software;
 
 #[cfg(target_os = "linux")]
 mod container;
+#[cfg(target_os = "linux")]
+mod execfacts;
+#[cfg(target_os = "linux")]
+mod hosted;
+#[cfg(all(target_os = "linux", any(feature = "ebpf", test)))]
+pub(crate) mod stdiosock;
 
 #[cfg(target_os = "linux")]
 mod dnswatch;
@@ -92,6 +100,10 @@ mod fswatch_win;
 #[cfg(target_os = "windows")]
 mod persistwatch;
 
+// 计划任务快照扫描与截断合并逻辑与平台无关，单测在各平台都能跑
+#[cfg(any(target_os = "windows", test))]
+mod persistwatch_tasks;
+
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -121,6 +133,10 @@ pub fn spawn(
         ),
         (
             "software",
+            cfg.collect_inventory && cfg!(target_os = "linux"),
+        ),
+        (
+            "ssh-keys",
             cfg.collect_inventory && cfg!(target_os = "linux"),
         ),
     ]);
@@ -174,6 +190,7 @@ pub fn spawn(
     if cfg.collect_inventory {
         inventory_linux::spawn(agent_id.clone(), sink.clone());
         software::spawn(agent_id.clone(), sink.clone());
+        sshkeys::spawn(sink.clone(), sshkeys::shared_state().clone());
     }
     #[cfg(target_os = "windows")]
     if cfg.collect_inventory {
@@ -309,6 +326,12 @@ impl EventSink {
         }
     }
 
+    /// 采集侧自己发现的丢失（如 netlink 接收缓冲溢出，丢了多少不知道），记一次，与上报堵塞的丢弃同一个计数
+    #[cfg(target_os = "linux")]
+    pub fn lost(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// 上报侧已关闭（断线重连后旧的一轮采集）。没有事件可发的采集循环靠它及时退出
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn is_closed(&self) -> bool {
@@ -320,6 +343,33 @@ impl EventSink {
 pub const ACTIVITY_LAUNCH: u32 = 1;
 /// OCSF 1007 活动类型：进程退出
 pub const ACTIVITY_TERMINATE: u32 = 2;
+/// OCSF 1007 活动类型：其他（标准输入输出接到网络连接上，见 stdiosock）
+#[cfg(all(target_os = "linux", any(feature = "ebpf", test)))]
+pub const ACTIVITY_OTHER: u32 = 99;
+
+/// 在 ProcessRegistry 锁外预先完成的 SSH 登录会话探测结果。
+/// 默认 `Unprobed` 时仍由 `process_event` 内部兜底探测（兼容旧测试路径）。
+#[derive(Default)]
+pub enum LoginProbe {
+    #[default]
+    Unprobed,
+    /// 进程已退场，允许沿父进程继承登录归属
+    #[cfg(target_os = "linux")]
+    Gone,
+    /// 已拿到明确结果（归属某次 SSH 登录，或明确不属于认得的登录）
+    #[cfg(target_os = "linux")]
+    Resolved(Option<Arc<serde_json::Value>>),
+}
+
+impl LoginProbe {
+    #[cfg(target_os = "linux")]
+    pub fn from_of(res: Option<Option<Arc<serde_json::Value>>>) -> Self {
+        match res {
+            None => Self::Gone,
+            Some(bound) => Self::Resolved(bound),
+        }
+    }
+}
 
 /// 一个进程的采集结果。用具名字段而非位置参数：
 /// exe 与 cmd_line 同为 Option<&str> 且相邻，位置传参很容易传反。
@@ -333,6 +383,87 @@ pub struct ProcessInfo<'a> {
     pub username: String,
     /// 退出码，仅退出事件（Terminate）可能拿到
     pub exit_code: Option<u32>,
+    /// 锁外预计算的可执行文件 SHA-256；None 表示尚未预计算，由 process_event 兜底计算
+    pub exe_sha256: Option<Option<String>>,
+    /// 锁外预探测的 SSH 登录归属；Unprobed 表示尚未预探测
+    pub login: LoginProbe,
+    /// 启动事件已由 register_launch 先行登记（eBPF 路径：慢的富化在锁外跑，登记不能等它）
+    #[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+    pub launch: Option<Launch>,
+}
+
+/// 先行登记的结果：启动事件稍后用它组装，GUID 与血缘以登记那一刻为准
+pub struct Launch {
+    guid: uuid::Uuid,
+    parent_guid: Option<uuid::Uuid>,
+    parent: Option<registry::Known>,
+    container: Option<Arc<Container>>,
+    command: Option<Arc<str>>,
+}
+
+/// 启动事件先登记、后组装时的第一步：同步在注册表里登记新进程（GUID、父进程、名字、路径、命令行、
+/// 启动时间、容器、平台指令，登录先沿父进程继承），不做任何慢操作。
+/// 之后到的退出事件、子进程启动事件都能立刻查到它；哈希与登录会话探测完成后再把 Launch 交给
+/// emit_process 发启动事件、补写登录。自检进程不登记，返回 None
+#[cfg_attr(not(all(target_os = "linux", feature = "ebpf")), allow(dead_code))]
+pub(super) fn register_launch(
+    registry: &mut ProcessRegistry,
+    pid: u32,
+    ppid: Option<u32>,
+    name: &str,
+    exe: Option<&str>,
+    cmd_line: Option<&str>,
+) -> Option<Launch> {
+    if registry.is_canary(true, pid, ppid) {
+        return None;
+    }
+    let cmd_line = cmd_line.map(|c| truncate(c, EVENT_CMD_LINE_MAX));
+    Some(launch_entry(
+        registry,
+        pid,
+        ppid,
+        full_name(name, exe),
+        exe,
+        cmd_line,
+    ))
+}
+
+fn launch_entry(
+    registry: &mut ProcessRegistry,
+    pid: u32,
+    ppid: Option<u32>,
+    name: &str,
+    exe: Option<&str>,
+    cmd_line: Option<&str>,
+) -> Launch {
+    let command = command_of(registry, pid, ppid);
+    let parent = ppid.and_then(|p| registry.known(p));
+    // 健康检查的认定要看这个 pid 之前的登记（原地 exec），登记新进程之前取
+    let container = container_or_inherited(registry, pid, ppid)
+        .map(|c| healthcheck_of(registry, pid, ppid, c, cmd_line));
+    let (guid, parent_guid) = registry.register(pid, ppid);
+    registry.describe(pid, name, exe);
+    registry.set_cmd_line(pid, cmd_line);
+    registry.annotate(
+        pid,
+        Some(std::time::SystemTime::now()),
+        container.clone(),
+        command.clone(),
+    );
+    registry.set_login(pid, ppid.and_then(|p| registry.login_of(p)));
+    Launch {
+        guid,
+        parent_guid,
+        parent,
+        container,
+        command,
+    }
+}
+
+/// 在加锁前解析经 fd 执行时的真实可执行路径（Linux），避免锁外算哈希与锁内路径不一致
+#[cfg(target_os = "linux")]
+pub(super) fn resolve_launch_exe(pid: u32, exe: Option<&str>, name: &str) -> Option<String> {
+    exe.and_then(|e| execfacts::real_exe(pid, e, name))
 }
 
 /// 用 /proc 快照预登记现有进程，之后派生的子进程才能找到父。
@@ -435,17 +566,22 @@ fn command_env(_pid: u32) -> Option<Arc<str>> {
     None
 }
 
-/// 新进程所属的 SSH 登录：按它自己的审计会话号认；进程已退场读不到时沿父进程继承。
-/// 读到了会话号但认不出，就是不属于认得的登录——不能再从父进程继承
+/// 新进程所属的 SSH 登录：优先使用调用方在锁外预探测的结果，避免持 ProcessRegistry 锁等待 journald；
+/// 未预探测时按审计会话号现查。读到了会话号但认不出，就是不属于认得的登录——不能再从父进程继承
 #[cfg(target_os = "linux")]
 fn login_of(
     registry: &ProcessRegistry,
     pid: u32,
     ppid: Option<u32>,
+    probe: LoginProbe,
 ) -> Option<Arc<serde_json::Value>> {
-    match sshsession::of(pid, ppid) {
-        Some(bound) => bound,
-        None => registry.login_of(ppid?),
+    match probe {
+        LoginProbe::Resolved(bound) => bound,
+        LoginProbe::Gone => registry.login_of(ppid?),
+        LoginProbe::Unprobed => match sshsession::of(pid, ppid) {
+            Some(bound) => bound,
+            None => registry.login_of(ppid?),
+        },
     }
 }
 
@@ -455,6 +591,7 @@ fn login_of(
     _registry: &ProcessRegistry,
     _pid: u32,
     _ppid: Option<u32>,
+    _probe: LoginProbe,
 ) -> Option<Arc<serde_json::Value>> {
     None
 }
@@ -606,48 +743,11 @@ fn container_of(_pid: u32) -> Option<Arc<Container>> {
 /// Linux 进程采集路径共用：按 pid 解析进程属主。
 /// 先读 /proc/<pid>/status 的 real uid，再查 /etc/passwd 映射成用户名；
 /// passwd 里没有退化为 uid 数字串（与轮询路径一致），进程已退场则给空串。
-/// uid→用户名几乎不变，解析结果带缓存，不在事件路径上反复读 passwd。
+/// 容器进程在 process_event 里再按容器自己的 passwd 解析一遍。
 #[cfg(target_os = "linux")]
 fn username_of(pid: u32) -> String {
-    use std::sync::{Mutex, OnceLock};
-
-    fn uid_of(pid: u32) -> Option<u32> {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        status.lines().find_map(|l| {
-            l.strip_prefix("Uid:")?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-    }
-
-    fn name_of(uid: u32) -> Option<String> {
-        static CACHE: OnceLock<Mutex<std::collections::HashMap<u32, Option<String>>>> =
-            OnceLock::new();
-        let cache = CACHE.get_or_init(Default::default);
-        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&uid) {
-            return hit.clone();
-        }
-        let name = std::fs::read_to_string("/etc/passwd")
-            .ok()
-            .and_then(|passwd| {
-                passwd.lines().find_map(|line| {
-                    let mut fields = line.split(':');
-                    let name = fields.next()?;
-                    fields.next()?; // 口令占位
-                    (fields.next()?.parse::<u32>().ok()? == uid).then(|| name.to_string())
-                })
-            });
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(uid, name.clone());
-        name
-    }
-
-    match uid_of(pid) {
-        Some(uid) => name_of(uid).unwrap_or_else(|| uid.to_string()),
+    match execfacts::uid_of(pid) {
+        Some(uid) => execfacts::username("/etc/passwd", uid).unwrap_or_else(|| uid.to_string()),
         None => String::new(),
     }
 }
@@ -780,7 +880,18 @@ fn process_event(
         ppid,
         username,
         exit_code,
+        exe_sha256,
+        login: login_probe,
+        launch,
     } = info;
+    // 经 fd 执行的程序换成真实目标，规则看到的 Image 才说得清执行了什么
+    #[cfg(target_os = "linux")]
+    let resolved = exe
+        .filter(|_| activity == ACTIVITY_LAUNCH)
+        .and_then(|e| execfacts::real_exe(pid, e, name));
+    #[cfg(not(target_os = "linux"))]
+    let resolved: Option<String> = None;
+    let exe = resolved.as_deref().or(exe);
 
     // 退出事件只认见过的进程，名字与路径从启动时的登记补上；没见过的退出
     // 配不上启动事件、也说不出是谁，只是噪声
@@ -808,35 +919,41 @@ fn process_event(
             )
         } else {
             let name = full_name(name, exe);
-            let command = command_of(registry, pid, ppid);
-            let login = login_of(registry, pid, ppid);
-            parent = ppid.and_then(|p| registry.known(p));
-            // 健康检查的认定要看这个 pid 之前的登记（原地 exec），登记新进程之前取
-            let container = container_or_inherited(registry, pid, ppid)
-                .map(|c| healthcheck_of(registry, pid, ppid, c, cmd_line));
-            let (guid, parent_guid) = registry.register(pid, ppid);
-            registry.describe(pid, name, exe);
-            registry.set_cmd_line(pid, cmd_line);
-            registry.annotate(pid, Some(now), container.clone(), command.clone());
-            registry.set_login(pid, login.clone());
+            let l = match launch {
+                Some(l) => l,
+                None => launch_entry(registry, pid, ppid, name, exe, cmd_line),
+            };
+            let login = login_of(registry, pid, ppid, login_probe);
+            // 先行登记之后 pid 可能已退出并被复用：登记换了主人就不再改它
+            if registry.guid_of(pid) == Some(l.guid) {
+                registry.set_login(pid, login.clone());
+            }
+            parent = l.parent;
             (
-                guid,
-                parent_guid,
+                l.guid,
+                l.parent_guid,
                 name,
                 exe,
                 None,
-                container,
-                command,
+                l.container,
+                l.command,
                 login,
             )
         };
+    let sha256 = match exe_sha256 {
+        Some(precomputed) => precomputed,
+        // 容器里的路径在宿主机上是另一个文件，宁可不报
+        None => exe
+            .filter(|_| container.is_none())
+            .and_then(hash::exe_sha256),
+    };
     let mut raw = serde_json::json!({
         "activity_id": activity,
         "process": {
             "pid": pid,
             "uid": guid.to_string(),
             "name": name,
-            "file": { "path": exe, "sha256": exe.and_then(hash::exe_sha256) },
+            "file": { "path": exe, "sha256": sha256 },
             "cmd_line": cmd_line,
             "exit_code": exit_code,
             "parent_process": {
@@ -850,21 +967,17 @@ fn process_event(
         None if activity != ACTIVITY_TERMINATE => ppid.and_then(live_parent),
         None => None,
     };
-    if let Some((name, exe, cmd_line)) = parent {
-        let pp = &mut raw["process"]["parent_process"];
-        if !name.is_empty() {
-            pp["name"] = name.into();
-        }
-        if let Some(exe) = exe {
-            pp["file"] = serde_json::json!({ "path": exe });
-        }
-        if let Some(cmd) = cmd_line {
-            pp["cmd_line"] = cmd.into();
-        }
+    if let Some(parent) = parent {
+        set_parent(&mut raw, parent);
     }
     if let Some(c) = &container {
         raw["container"] = c.to_json();
     }
+    #[cfg(target_os = "linux")]
+    let username = match activity {
+        ACTIVITY_LAUNCH => launch_facts(&mut raw, pid, container.is_some()).unwrap_or(username),
+        _ => username,
+    };
     if let Some(id) = &command {
         raw["platform_command"] = serde_json::json!({ "uid": id.as_ref() });
     }
@@ -894,6 +1007,135 @@ fn process_event(
         raw_json: raw.to_string(),
         dropped_events: 0, // 由 EventSink 在发送时填当前累计值
     })
+}
+
+fn set_parent(
+    raw: &mut serde_json::Value,
+    (name, exe, cmd_line): (String, Option<String>, Option<String>),
+) {
+    let pp = &mut raw["process"]["parent_process"];
+    if !name.is_empty() {
+        pp["name"] = name.into();
+    }
+    if let Some(exe) = exe {
+        pp["file"] = serde_json::json!({ "path": exe });
+    }
+    if let Some(cmd) = cmd_line {
+        pp["cmd_line"] = cmd.into();
+    }
+}
+
+/// 启动事件补上 exec 那一刻才读得到的事实（见 execfacts）：控制终端；容器进程再看程序是否来自
+/// overlay 可写层，并返回按容器自己的 passwd 解析的用户名
+#[cfg(target_os = "linux")]
+fn launch_facts(raw: &mut serde_json::Value, pid: u32, in_container: bool) -> Option<String> {
+    if let Some(tty) = execfacts::tty(pid) {
+        raw["process"]["tty"] = tty.into();
+    }
+    if !in_container {
+        return None;
+    }
+    if execfacts::in_upper_layer(pid) {
+        raw["process"]["file"]["upper_layer"] = true.into();
+    }
+    container_username(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn container_username(pid: u32) -> Option<String> {
+    let uid = execfacts::uid_of(pid)?;
+    execfacts::username(&format!("/proc/{pid}/root/etc/passwd"), uid)
+}
+
+/// 标准输入输出被接到 TCP 连接上（见 stdiosock）：报成一条 Other 活动的进程事件，挂在这个进程的血缘上。
+/// 进程被周期折叠压着的启动事件（连同祖先）先补发，返回值按发送顺序排好
+#[cfg(all(target_os = "linux", any(feature = "ebpf", test)))]
+pub(crate) fn stdio_socket_event(
+    agent_id: &str,
+    registry: &mut ProcessRegistry,
+    pid: u32,
+    fd: u32,
+    sock: &stdiosock::Socket,
+) -> Vec<AgentEvent> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    registry.reveal(pid);
+    let mut out = registry.take_outbox();
+    let known = registry.known(pid);
+    let (name, exe, cmd_line) = match &known {
+        Some(k) => (k.name.clone(), k.exe.clone(), k.cmd_line.clone()),
+        None => live_parent(pid).unwrap_or_default(),
+    };
+    let container = match &known {
+        Some(k) => k.container.clone(),
+        None => container_of(pid),
+    };
+    let ppid = container::ppid(pid);
+    // dup 紧跟在 exec 之后，两路事件分头处理，它的启动事件可能还没登记：先占位，启动事件沿用这个 GUID，
+    // 快路径结束进程时才核对得上身份
+    let guid = match &known {
+        Some(k) => k.guid,
+        None => {
+            let guid = registry.placeholder(pid);
+            registry.describe(pid, &name, exe.as_deref());
+            registry.set_cmd_line(pid, cmd_line.as_deref());
+            guid
+        }
+    };
+    let parent_guid = ppid.and_then(|p| registry.guid_of(p));
+    let endpoint =
+        |a: std::net::SocketAddr| serde_json::json!({ "ip": a.ip().to_string(), "port": a.port() });
+    let mut raw = serde_json::json!({
+        "activity_id": ACTIVITY_OTHER,
+        "process": {
+            "pid": pid,
+            "uid": guid.to_string(),
+            "name": name,
+            "file": { "path": exe },
+            "cmd_line": cmd_line,
+            "parent_process": { "pid": ppid, "uid": parent_guid.map(|g| g.to_string()) },
+        },
+        "stdio_socket": { "fd": fd, "protocol": "tcp" },
+        "src_endpoint": endpoint(sock.local),
+        "dst_endpoint": endpoint(sock.remote),
+    });
+    let parent = ppid.and_then(|p| match registry.known(p) {
+        Some(k) => Some((k.name, k.exe, k.cmd_line)),
+        None => live_parent(p),
+    });
+    if let Some(parent) = parent {
+        set_parent(&mut raw, parent);
+    }
+    if let Some(c) = &container {
+        raw["container"] = c.to_json();
+    }
+    if let Some(k) = &known {
+        if let Some(id) = &k.command {
+            raw["platform_command"] = serde_json::json!({ "uid": id.as_ref() });
+        }
+        if let Some(login) = &k.login {
+            raw["login_session"] = login.as_ref().clone();
+        }
+    }
+    let username = container
+        .as_ref()
+        .and_then(|_| container_username(pid))
+        .unwrap_or_else(|| username_of(pid));
+    out.push(AgentEvent {
+        agent_id: agent_id.to_string(),
+        ts_unix_ns: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as i64,
+        class_uid: 1007,
+        process_guid: guid.to_string(),
+        parent_process_guid: parent_guid.map(|g| g.to_string()).unwrap_or_default(),
+        username,
+        conn_tuple: String::new(),
+        raw_json: raw.to_string(),
+        dropped_events: 0,
+    });
+    out
 }
 
 #[cfg(test)]
@@ -946,6 +1188,70 @@ mod tests {
         assert_eq!(child.class_uid, 1007);
         assert!(!parent.process_guid.is_empty());
         assert!(!child.process_guid.is_empty());
+    }
+
+    /// 标准输入输出接到 TCP 上：Other 活动、挂在启动时登记的 GUID 上，带两端地址与被覆盖的描述符
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_socket_event_joins_process_lineage() {
+        let mut reg = ProcessRegistry::default();
+        let launch = process_event(
+            "agent-1",
+            &mut reg,
+            ACTIVITY_LAUNCH,
+            ProcessInfo {
+                pid: 4_000_001,
+                name: "bash",
+                exe: Some("/usr/bin/bash"),
+                cmd_line: Some("bash -i"),
+                username: "u".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sock = stdiosock::Socket {
+            inode: 7,
+            local: "10.0.2.15:50000".parse().unwrap(),
+            remote: "203.0.113.9:4444".parse().unwrap(),
+        };
+        let out = stdio_socket_event("agent-1", &mut reg, 4_000_001, 0, &sock);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].process_guid, launch.process_guid);
+        let v: Value = serde_json::from_str(&out[0].raw_json).unwrap();
+        assert_eq!(v["activity_id"], ACTIVITY_OTHER);
+        assert_eq!(v["process"]["name"], "bash");
+        assert_eq!(v["process"]["file"]["path"], "/usr/bin/bash");
+        assert_eq!(v["process"]["cmd_line"], "bash -i");
+        assert_eq!(v["stdio_socket"]["fd"], 0);
+        assert_eq!(v["dst_endpoint"]["ip"], "203.0.113.9");
+        assert_eq!(v["dst_endpoint"]["port"], 4444);
+        assert_eq!(v["src_endpoint"]["port"], 50000);
+    }
+
+    /// dup 事件先于启动事件处理：先占位，随后的启动事件沿用同一个 GUID
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_socket_before_launch_shares_guid() {
+        let mut reg = ProcessRegistry::default();
+        let sock = stdiosock::Socket {
+            inode: 7,
+            local: "10.0.2.15:50000".parse().unwrap(),
+            remote: "203.0.113.9:4444".parse().unwrap(),
+        };
+        let out = stdio_socket_event("agent-1", &mut reg, 4_000_002, 0, &sock);
+        assert!(!out[0].process_guid.is_empty());
+        let launch = process_event(
+            "agent-1",
+            &mut reg,
+            ACTIVITY_LAUNCH,
+            ProcessInfo {
+                pid: 4_000_002,
+                name: "bash",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(launch.process_guid, out[0].process_guid);
     }
 
     #[test]
@@ -1076,6 +1382,106 @@ mod tests {
         assert_eq!(v["process"]["uid"], launch.process_guid);
     }
 
+    /// 先行登记（eBPF 路径）：富化完成前到的退出事件和子进程启动事件都认得它，
+    /// 随后发出的启动事件沿用登记时的 GUID，登录归属先沿父进程继承、富化后补写
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn registered_launch_is_visible_before_its_event() {
+        let (gp, parent, child) = (5_000_001, 5_000_002, 5_000_003);
+        let mut reg = ProcessRegistry::default();
+        reg.seed(gp, "sshd", Some("/usr/sbin/sshd"));
+        let session = Arc::new(serde_json::json!({ "uid": "s-1" }));
+        reg.set_login(gp, Some(session.clone()));
+
+        let pl =
+            register_launch(&mut reg, parent, Some(gp), "bash", Some("/bin/bash"), None).unwrap();
+        let parent_guid = pl.guid.to_string();
+        assert_eq!(
+            reg.login_of(parent),
+            Some(session.clone()),
+            "登录先沿父进程继承"
+        );
+
+        // 子进程的启动先于父进程的富化完成：血缘照样连得上
+        let cl = register_launch(
+            &mut reg,
+            child,
+            Some(parent),
+            "id",
+            Some("/usr/bin/id"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cl.parent_guid.map(|g| g.to_string()),
+            Some(parent_guid.clone())
+        );
+        let child_launch = emit_process(
+            "agent-1",
+            &mut reg,
+            ACTIVITY_LAUNCH,
+            ProcessInfo {
+                pid: child,
+                name: "id",
+                exe: Some("/usr/bin/id"),
+                ppid: Some(parent),
+                exe_sha256: Some(None),
+                login: LoginProbe::Gone,
+                launch: Some(cl),
+                ..Default::default()
+            },
+        );
+        let child_launch = child_launch.last().unwrap();
+        assert_eq!(child_launch.parent_process_guid, parent_guid);
+        let v: Value = serde_json::from_str(&child_launch.raw_json).unwrap();
+        assert_eq!(v["login_session"]["uid"], "s-1");
+        assert_eq!(v["process"]["parent_process"]["name"], "bash");
+
+        // 父进程的退出先于它的启动事件：不丢，GUID 一致
+        let exit = emit_process(
+            "agent-1",
+            &mut reg,
+            ACTIVITY_TERMINATE,
+            ProcessInfo {
+                pid: parent,
+                exit_code: Some(1),
+                exe_sha256: Some(None),
+                ..Default::default()
+            },
+        );
+        let exit = exit.last().expect("先行登记过的进程退出不能被丢");
+        assert_eq!(exit.process_guid, parent_guid);
+        let v: Value = serde_json::from_str(&exit.raw_json).unwrap();
+        assert_eq!(v["process"]["name"], "bash");
+
+        let resolved = Arc::new(serde_json::json!({ "uid": "s-2" }));
+        let launch = emit_process(
+            "agent-1",
+            &mut reg,
+            ACTIVITY_LAUNCH,
+            ProcessInfo {
+                pid: parent,
+                name: "bash",
+                exe: Some("/bin/bash"),
+                ppid: Some(gp),
+                exe_sha256: Some(None),
+                login: LoginProbe::Resolved(Some(resolved.clone())),
+                launch: Some(pl),
+                ..Default::default()
+            },
+        );
+        let launch = launch.last().unwrap();
+        assert_eq!(launch.process_guid, parent_guid);
+        assert_eq!(
+            launch.parent_process_guid,
+            reg.guid_of(gp).unwrap().to_string()
+        );
+        let v: Value = serde_json::from_str(&launch.raw_json).unwrap();
+        assert_eq!(v["login_session"]["uid"], "s-2");
+        assert_eq!(reg.login_of(parent), Some(resolved), "富化后补写登录");
+        assert!(reg.is_exited(parent), "已退出的登记照常排队删除");
+    }
+
     /// 登录归属：进程自己的 /proc 读不到（已退场）时沿父进程继承，事件里写成 login_session
     #[cfg(target_os = "linux")]
     #[test]
@@ -1123,6 +1529,27 @@ mod tests {
         .unwrap();
         let v: Value = serde_json::from_str(&evt.raw_json).unwrap();
         assert!(v.get("login_session").is_none());
+
+        // 锁外预探测结果（LoginProbe::Resolved 与 exe_sha256）应直接复用，不重新阻塞探测
+        let pre_login = Arc::new(login.to_json(Some(99)));
+        let evt = process_event(
+            "a",
+            &mut reg,
+            ACTIVITY_LAUNCH,
+            ProcessInfo {
+                pid: gone - 2,
+                name: "sh",
+                exe: Some("/nonexistent/precomputed"),
+                ppid: Some(2),
+                exe_sha256: Some(Some("deadbeef".into())),
+                login: LoginProbe::Resolved(Some(pre_login)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&evt.raw_json).unwrap();
+        assert_eq!(v["login_session"]["uid"], "99");
+        assert_eq!(v["process"]["file"]["sha256"], "deadbeef");
     }
 
     /// 指令打标：agent 直接拉起的进程看环境变量，后代沿血缘继承；别的进程设了同名变量也不算
@@ -1345,7 +1772,7 @@ mod tests {
         let v: Value = serde_json::from_str(&exit.raw_json).unwrap();
         assert_eq!(v["process"]["exit_code"], 3);
         assert!(v["duration_ms"].is_u64() && v["process"]["created_time"].is_u64());
-        assert!(reg.known(400).is_none(), "退出后应删掉登记");
+        assert!(reg.is_exited(400), "退出后应排进删除队列");
     }
 
     /// 早于 agent 启动的进程由快照登记，退出时照样报出名字；
@@ -1696,7 +2123,7 @@ mod tests {
         backdate(&mut reg, 506, std::time::Duration::from_millis(10));
         assert!(reg.known(506).is_some());
         assert!(exit_pid(&mut reg, 506, Some(0)).is_empty());
-        assert!(reg.known(506).is_none(), "抑制后登记必须清掉");
+        assert!(reg.is_exited(506), "抑制后登记必须排进删除队列");
         // pid 紧接着被复用：新进程拿到的是自己的血缘，不指向上一条
         let reused = launch_pid(&mut reg, 506);
         assert_eq!(reused.len(), 1);

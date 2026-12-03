@@ -6,6 +6,7 @@ package correlate
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"openxdr/server/ent/asset"
 	"openxdr/server/ent/event"
 	"openxdr/server/ent/incident"
+	"openxdr/server/internal/attemptoutcome"
 	"openxdr/server/internal/automation"
 	"openxdr/server/internal/closurereview"
 	"openxdr/server/internal/incidentstate"
@@ -37,6 +39,7 @@ var (
 
 type Engine struct {
 	DB            *ent.Client
+	SQL           *sql.DB
 	Rules         sigma.Catalog
 	Window        time.Duration
 	Interval      time.Duration
@@ -62,7 +65,20 @@ func (e *Engine) Run(ctx context.Context) {
 	}
 }
 
+var errIncidentClosed = errors.New("incident closed concurrently")
+
 func (e *Engine) batch(ctx context.Context) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		err := e.runBatch(ctx)
+		if errors.Is(err, errIncidentClosed) {
+			continue
+		}
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) runBatch(ctx context.Context) error {
 	tx, err := e.DB.Tx(ctx)
 	if err != nil {
 		return err
@@ -90,6 +106,9 @@ func (e *Engine) batchTx(ctx context.Context, tx *ent.Tx) error {
 		WithAsset().
 		All(ctx)
 	if err != nil || len(pending) == 0 {
+		return err
+	}
+	if err := attemptoutcome.ReopenForPendingAlerts(ctx, tx, e.SQL, pending, time.Now()); err != nil {
 		return err
 	}
 
@@ -285,7 +304,10 @@ func (e *Engine) batchTx(ctx context.Context, tx *ent.Tx) error {
 			return err
 		}
 		now := time.Now()
-		upd := e.DB.Incident.UpdateOneID(incID).SetGraph(g.raw())
+		upd := e.DB.Incident.Update().Where(incident.IDEQ(incID)).SetGraph(g.raw())
+		if !created[incID] {
+			upd.Where(incident.StatusIn("open", "triaged"))
+		}
 		if evidence[incID] {
 			upd.SetEvidenceAt(now).ClearClosureProposal()
 		}
@@ -298,8 +320,12 @@ func (e *Engine) batchTx(ctx context.Context, tx *ent.Tx) error {
 		if escalate[incID] {
 			upd.ClearNotifiedAt()
 		}
-		if err := upd.Exec(ctx); err != nil {
+		n, err := upd.Save(ctx)
+		if err != nil {
 			return err
+		}
+		if n == 0 {
+			return errIncidentClosed
 		}
 		kind := incidentstate.EvidenceUpdated
 		if created[incID] {

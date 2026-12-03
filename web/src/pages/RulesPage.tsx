@@ -5,19 +5,27 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { backtestRule, fetchRules, type RuleRow } from '../api'
 import { AttackMatrix } from '../components/AttackMatrix'
+import { CustomRules } from '../components/CustomRules'
 import { EventKind } from '../components/EventKind'
 import { eventSummary } from '../components/eventSummary'
 import { CLASS_KEY, fmtTime, SeverityTag } from '../components/format'
 import { HostLink } from '../components/HostLink'
 import { LoadError } from '../components/LoadError'
 import { FilterCard, Page, STICKY_HEADER } from '../components/Page'
-import { useI18n } from '../i18n'
+import { useI18n, type MsgKey } from '../i18n'
 
 // 检测规则：规则库热重载，这里看到的就是引擎里正在跑的版本；
 // "无数据源"提醒运营：规则加载了，但没有采集面供数，纯摆设。
 // ATT&CK 矩阵是同一份规则按战术排开，作为第二个标签放在这里
+// 数据源：类别名走前端翻译，括号里的采集端（agent / sensor / syslog）沿用服务端；服务端原文是中文，直接显示英文界面会漏中文
+function sourceLabel(r: RuleRow, t: (k: MsgKey) => string) {
+  if (r.classUid === 0) return t('allClasses')
+  const collector = /（(.+)）$/.exec(r.source)?.[1]
+  return CLASS_KEY[r.classUid] ? [t(CLASS_KEY[r.classUid]), collector].filter(Boolean).join(' · ') : r.source
+}
+
 export function RulesPage() {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const [params, setParams] = useSearchParams()
   // 搜索词放 URL：事件详情里点规则名会带着规则 ID 跳过来
   const q = params.get('q') ?? ''
@@ -51,7 +59,7 @@ export function RulesPage() {
   const activeQ = (draft || q).trim().toLowerCase()
   const hasFilters = Boolean(activeQ || sev || classFilter || platformFilter || dataSourceFilter)
   const rows = (data ?? []).filter(r =>
-    (!activeQ || (r.title + ' ' + r.id + ' ' + (r.author ?? '') + ' ' + (r.source ?? '')).toLowerCase().includes(activeQ)) &&
+    (!activeQ || (r.title + ' ' + (r.titleEn ?? '') + ' ' + r.id + ' ' + (r.author ?? '') + ' ' + (r.source ?? '')).toLowerCase().includes(activeQ)) &&
     (!sev || r.severity === sev) &&
     (!classFilter || r.classUid === classFilter) &&
     (!platformFilter || r.product === platformFilter) &&
@@ -91,13 +99,13 @@ export function RulesPage() {
         columns={[
           {
             title: t('thRule'), dataIndex: 'title',
-            sorter: (a, b) => (a.title || a.id).localeCompare(b.title || b.id),
-            render: (v, r) => <><Tooltip title={r.id}><Typography.Text copyable={{ text: r.id, tooltips: [r.id, t('copied')] }}>{v || r.id}</Typography.Text></Tooltip>{r.signal && <Tooltip title={t('ruleSignalHint')}><Tag style={{ marginLeft: 8 }}>{t('ruleSignal')}</Tag></Tooltip>}{r.kind && <Space size={4} wrap style={{ display: 'flex', marginTop: 4 }}><Tag>{t(r.kind === 'event_count' ? 'temporalCount' : r.kind === 'temporal' ? 'temporalUnordered' : 'temporalSequence')}</Tag><Typography.Text type="secondary">{t('temporalRuleWindow', { seconds: r.windowSeconds ?? 0 })}{r.threshold ? ` · ${t('temporalRuleThreshold', { count: r.threshold })}` : ''}</Typography.Text></Space>}{r.author && <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }}>{t('ruleBy', { author: r.author })}</Typography.Text>}</>,
+            sorter: (a, b) => (a.title || a.id).localeCompare(b.title || b.id, 'zh-CN'),
+            render: (v, r) => <><Tooltip title={r.titleEn ? `${r.titleEn} · ${r.id}` : r.id}><Typography.Text copyable={{ text: r.id, tooltips: [r.id, t('copied')] }}>{(locale === 'en' && r.titleEn) || v || r.id}</Typography.Text></Tooltip>{r.custom && <Tag color="blue" style={{ marginLeft: 8 }}>{t('ruleCustomTag')}</Tag>}{r.signal && <Tooltip title={t('ruleSignalHint')}><Tag style={{ marginLeft: 8 }}>{t('ruleSignal')}</Tag></Tooltip>}{r.kind && <Space size={4} wrap style={{ display: 'flex', marginTop: 4 }}><Tag>{t(r.kind === 'event_count' ? 'temporalCount' : r.kind === 'temporal' ? 'temporalUnordered' : 'temporalSequence')}</Tag><Typography.Text type="secondary">{t('temporalRuleWindow', { seconds: r.windowSeconds ?? 0 })}{r.threshold ? ` · ${t('temporalRuleThreshold', { count: r.threshold })}` : ''}</Typography.Text></Space>}{r.author && <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }}>{t('ruleBy', { author: r.author })}</Typography.Text>}</>,
           },
           { title: t('thSeverity'), dataIndex: 'severity', width: 95, render: v => <SeverityTag value={v} />, sorter: (a, b) => a.severity - b.severity },
           { title: t('thClass'), dataIndex: 'classUid', width: 115, sorter: (a, b) => a.classUid - b.classUid, render: v => (CLASS_KEY[v] ? t(CLASS_KEY[v]) : v || t('allClasses')) },
           { title: t('thPlatform'), dataIndex: 'product', width: 115, sorter: (a, b) => (a.product ?? '').localeCompare(b.product ?? ''), render: v => v || '-' },
-          { title: t('thDataSource'), width: 190, sorter: (a, b) => Number(a.ingested) - Number(b.ingested), render: (_, r) => (r.ingested ? <Tag>{r.kind ? t('temporalRuleSource') : r.source}</Tag> : <Tag color="warning">{t('noDataSource')}</Tag>) },
+          { title: t('thDataSource'), width: 190, sorter: (a, b) => Number(a.ingested) - Number(b.ingested), render: (_, r) => (r.ingested ? <Tag>{r.kind ? t('temporalRuleSource') : sourceLabel(r, t)}</Tag> : <Tag color="warning">{t('noDataSource')}</Tag>) },
           {
             title: '', width: 92, align: 'right',
             render: (_, r) => r.kind ? (
@@ -116,10 +124,11 @@ export function RulesPage() {
   return (
     <Page title={t('navRules')} subtitle={t('rulesSummary', { n: data?.length ?? 0, nodata: noData })}>
       <Tabs
-        activeKey={params.get('tab') === 'attack' ? 'attack' : 'list'}
-        onChange={k => setParams(k === 'attack' ? { tab: 'attack' } : {}, { replace: true })}
+        activeKey={['attack', 'custom'].includes(params.get('tab') ?? '') ? params.get('tab')! : 'list'}
+        onChange={k => setParams(k === 'list' ? {} : { tab: k }, { replace: true })}
         items={[
           { key: 'list', label: t('rulesList'), children: list },
+          { key: 'custom', label: t('rulesCustom'), children: <CustomRules /> },
           { key: 'attack', label: t('navAttack'), children: <AttackMatrix /> },
         ]}
       />

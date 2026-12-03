@@ -1,11 +1,20 @@
 package grpcsvc
 
 import (
+	"bytes"
+	"context"
+	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 
+	"openxdr/server/internal/enroll"
+	"openxdr/server/internal/ingest"
 	"openxdr/server/pb"
 )
 
@@ -186,5 +195,94 @@ func TestFlowAsset(t *testing.T) {
 		if id != c.want || os != c.os {
 			t.Errorf("%s>%s：want %v %q got %v %q", c.src, c.dst, c.want, c.os, id, os)
 		}
+	}
+}
+
+// SensorRegisterResponse 含 upgrade_signature 字段的 protobuf 编解码往返与 SensorDist 签名读取。
+func TestSensorRegisterResponseSignatureRoundtrip(t *testing.T) {
+	dir := t.TempDir()
+	sig := bytes.Repeat([]byte{0x42}, 64)
+	sigPath := filepath.Join(dir, "openxdr-sensor-linux-amd64.sig")
+	if err := os.WriteFile(sigPath, []byte(hex.EncodeToString(sig)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dist := enroll.SensorDist(dir)
+	gotSig := dist.Signature("linux-amd64")
+	if !bytes.Equal(gotSig, sig) {
+		t.Fatalf("SensorDist 应读出 64 字节签名：%x", gotSig)
+	}
+
+	orig := &pb.SensorRegisterResponse{
+		UpgradeSha256:    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+		UpgradePlatform:  "linux-amd64",
+		UpgradeSignature: gotSig,
+	}
+	wire, err := proto.Marshal(orig)
+	if err != nil {
+		t.Fatalf("序列化 SensorRegisterResponse 失败：%v", err)
+	}
+	var decoded pb.SensorRegisterResponse
+	if err := proto.Unmarshal(wire, &decoded); err != nil {
+		t.Fatalf("反序列化 SensorRegisterResponse 失败：%v", err)
+	}
+	if decoded.GetUpgradeSha256() != orig.UpgradeSha256 ||
+		decoded.GetUpgradePlatform() != orig.UpgradePlatform ||
+		!bytes.Equal(decoded.GetUpgradeSignature(), orig.UpgradeSignature) {
+		t.Fatalf("编解码往返不一致：got=%+v want=%+v", &decoded, orig)
+	}
+}
+
+// 缓存未过期直接命中内存快照（不触库），过期后重新查库（无 DB 时返回空）。
+func TestSensorAssetIPIndexCache(t *testing.T) {
+	id := uuid.New()
+	s := &SensorServer{assetCacheTTL: 50 * time.Millisecond}
+	s.assets.at = time.Now()
+	s.assets.byIP = map[string]*uuid.UUID{"10.0.0.5": &id}
+	s.assets.byOS = map[string]string{"10.0.0.5": "linux"}
+
+	byIP, byOS, err := s.assetIPIndex(context.Background())
+	if err != nil {
+		t.Fatalf("命中缓存不应报错：%v", err)
+	}
+	if byIP["10.0.0.5"] != &id || byOS["10.0.0.5"] != "linux" {
+		t.Fatalf("未命中内存缓存：byIP=%v byOS=%v", byIP, byOS)
+	}
+
+	// 过期后走查库分支（DB=nil 返回 nil）
+	s.assets.at = time.Now().Add(-time.Second)
+	byIP, byOS, err = s.assetIPIndex(context.Background())
+	if err != nil || byIP != nil || byOS != nil {
+		t.Fatalf("缓存过期且无 DB 应返回 nil：byIP=%v byOS=%v err=%v", byIP, byOS, err)
+	}
+}
+
+type captureBus struct{ got []ingest.Envelope }
+
+func (b *captureBus) Publish(_ context.Context, e ingest.Envelope) error {
+	b.got = append(b.got, e)
+	return nil
+}
+func (b *captureBus) Ready() bool  { return true }
+func (b *captureBus) Close() error { return nil }
+
+// 探针上报的会话带 NUL：入队前要剥掉，否则 jsonb 报 22P05，整批反复重投卡死分片；事件 ID 按清洗后的内容算
+func TestSensorFlowRawIsSanitized(t *testing.T) {
+	bus := &captureBus{}
+	s := &SensorServer{Events: bus}
+	f := &pb.FlowRecord{SrcIp: "10.0.0.5", DstIp: "8.8.8.8", SrcPort: 5353, DstPort: 53, Protocol: 17,
+		StartUnixNs: 1, EndUnixNs: 2, DnsQuery: "evil\x00.example.com", HttpHost: "h\x00ost"}
+	if err := s.enqueue(context.Background(), &pb.FlowBatch{SensorId: "sensor-1", Flows: []*pb.FlowRecord{f}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(bus.got) != 1 {
+		t.Fatalf("应入队一条：%d", len(bus.got))
+	}
+	e := bus.got[0]
+	if bytes.Contains(e.Raw, []byte(`\u0000`)) || !bytes.Contains(e.Raw, []byte(`"evil.example.com"`)) {
+		t.Fatalf("NUL 应被剥掉：%s", e.Raw)
+	}
+	want := ingest.StableID("sensor-1", "1", "2", connTuple(f), string(e.Raw))
+	if e.ID != want {
+		t.Fatalf("事件 ID 应按清洗后的内容算：%s != %s", e.ID, want)
 	}
 }

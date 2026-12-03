@@ -34,12 +34,17 @@ func (s *SensorServer) Register(ctx context.Context, req *pb.SensorRegisterReque
 	if err != nil {
 		return nil, err
 	}
-	a, err := s.DB.Asset.Query().Where(asset.HostnameEQ(host)).First(ctx)
-	if ent.IsNotFound(err) {
-		a, err = s.DB.Asset.Create().SetHostname(host).SetOs("linux").Save(ctx)
+	// 老版本探针不报操作系统，那时只有 Linux 版
+	osName := req.Os
+	if osName == "" {
+		osName = "linux"
 	}
+	a, err := assetByHostname(ctx, s.DB, host, osName)
 	if err != nil {
 		return nil, err
+	}
+	if a.RetiredAt != nil {
+		return nil, status.Error(codes.PermissionDenied, "主机已下线，需用接入令牌重新接入")
 	}
 	upd := a.Update().SetSensorVersion(req.Version).SetSensorSeen(time.Now())
 	// 同机有 agent 时地址以 agent 为准；只有探针的主机由探针登记地址，
@@ -48,15 +53,16 @@ func (s *SensorServer) Register(ctx context.Context, req *pb.SensorRegisterReque
 		upd.SetIPAddrs(req.IpAddrs)
 	}
 	if a.Os == nil {
-		upd.SetOs("linux")
+		upd.SetOs(osName)
 	}
 	if err := upd.Exec(ctx); err != nil {
 		return nil, err
 	}
 	resp := &pb.SensorRegisterResponse{}
-	if platform := s.Dist.Platform("linux", req.Arch); s.AutoUpgrade && req.BinarySha256 != "" && platform != "" {
+	if platform := s.Dist.Platform(osName, req.Arch); s.AutoUpgrade && req.BinarySha256 != "" && platform != "" {
 		if want := s.Dist.SHA256(platform); want != "" && want != req.BinarySha256 {
 			resp.UpgradeSha256, resp.UpgradePlatform = want, platform
+			resp.UpgradeSignature = s.Dist.Signature(platform)
 			slog.Info("下发 sensor 升级", "host", host, "from", req.Version, "platform", platform)
 		}
 	}
@@ -87,6 +93,9 @@ type sensorHealth struct {
 	PacketRate     uint64                `json:"packetRate"`
 	FlowRate       uint64                `json:"flowRate"`
 	Capabilities   map[string]capability `json:"capabilities"`
+
+	// TLSBudgetExhausted TLS 重组预算打满、放弃证书解析的流数；为 0 或旧版探针不发
+	TLSBudgetExhausted uint64 `json:"tlsBudgetExhausted,omitempty"`
 }
 
 func parseSensorHealth(raw string, now time.Time) (sensorHealth, error) {
@@ -94,7 +103,7 @@ func parseSensorHealth(raw string, now time.Time) (sensorHealth, error) {
 	if err := decodeHealth(raw, &h); err != nil {
 		return h, err
 	}
-	for _, n := range []uint64{h.Packets, h.Flows, h.KernelDrops, h.QueueDrops, h.PacketRate, h.FlowRate} {
+	for _, n := range []uint64{h.Packets, h.Flows, h.KernelDrops, h.QueueDrops, h.TLSBudgetExhausted, h.PacketRate, h.FlowRate} {
 		if n > safeInteger {
 			return h, status.Error(codes.InvalidArgument, "抓包计数越界")
 		}
@@ -123,7 +132,7 @@ func (s *SensorServer) ReportHealth(ctx context.Context, req *pb.SensorHealthReq
 	if err != nil {
 		return nil, status.Error(codes.Internal, "状态编码失败")
 	}
-	a, err := s.DB.Asset.Query().Where(asset.HostnameEQ(host), asset.SensorSeenNotNil()).First(ctx)
+	a, err := s.DB.Asset.Query().Where(asset.HostnameEQ(host), asset.SensorSeenNotNil(), asset.RetiredAtIsNil()).First(ctx)
 	if ent.IsNotFound(err) {
 		return nil, status.Error(codes.NotFound, "探针尚未注册")
 	}

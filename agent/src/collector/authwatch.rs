@@ -6,16 +6,17 @@
 //!
 //! wtmp 只记分配了 tty 的会话，`ssh host cmd` 这种不开 pty 的远程执行根本
 //! 不落 wtmp，而它恰恰是拿到密钥后最常见的用法；Debian 13 又把 wtmp 换成了
-//! wtmpdb。所以 SSH 以 sshd 自己的日志为准：journal 可读时，wtmp/btmp 里带
-//! 远端地址的记录交给 journal，避免同一次登录报两遍；journal 不可用时照旧。
+//! wtmpdb。所以 SSH 以 sshd 自己的日志为准：journal 可读时，wtmp/btmp 里 sshd 记的
+//! 那几条交给 journal，避免同一次登录报两遍；journal 不可用时照旧。journal 只订了 sshd，
+//! xrdp、telnet、mosh、图形登录这些带远端地址的记录仍从 wtmp/btmp 报。
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::pb::AgentEvent;
 
@@ -31,6 +32,12 @@ const RECORD_SIZE: usize = 384;
 const MAX_RECORDS_PER_READ: usize = 1024;
 const MAX_JOURNAL_LINE: usize = 16 * 1024;
 const USER_PROCESS: i16 = 7;
+/// journal 报过的 SSH 成功登录留多久等 wtmp 里同一次登录的记录来对（wtmp 每 5 秒读一次）
+const JOURNAL_SEEN_TTL: Duration = Duration::from_secs(60);
+const MAX_JOURNAL_SEEN: usize = 256;
+
+/// journal 报过的 SSH 成功登录：(用户, 来源, 时刻)
+type Seen = Arc<Mutex<Vec<(String, String, Instant)>>>;
 
 pub fn spawn(agent_id: String, sink: EventSink) {
     std::thread::spawn(move || run(&agent_id, &sink));
@@ -45,7 +52,8 @@ struct Tail {
 }
 
 fn run(agent_id: &str, sink: &EventSink) {
-    let (mut child, journal) = spawn_sshd_journal(agent_id.to_string(), sink.clone());
+    let seen: Seen = Default::default();
+    let (mut child, journal) = spawn_sshd_journal(agent_id.to_string(), sink.clone(), seen.clone());
     let mut tails = [
         Tail {
             path: "/var/log/wtmp",
@@ -82,7 +90,7 @@ fn run(agent_id: &str, sink: &EventSink) {
                 Err(_) => continue,
             };
             for rec in records {
-                if ssh_via_journal && !rec.host.is_empty() {
+                if ssh_via_journal && covered_by_journal(&rec, t.failure, &seen) {
                     continue;
                 }
                 if !sink.send(auth_event(agent_id, &rec, t.failure)) {
@@ -101,7 +109,11 @@ fn run(agent_id: &str, sink: &EventSink) {
 
 /// 跟 journald 的 sshd 日志，返回 journalctl 子进程（由调用方回收）与存活标志。
 /// 标志在 journalctl 存活期间为 true，它退出（没有 systemd、无权读 journal）后 wtmp/btmp 接回远程登录。
-fn spawn_sshd_journal(agent_id: String, sink: EventSink) -> (Option<Child>, Arc<AtomicBool>) {
+fn spawn_sshd_journal(
+    agent_id: String,
+    sink: EventSink,
+    seen: Seen,
+) -> (Option<Child>, Arc<AtomicBool>) {
     let alive = Arc::new(AtomicBool::new(false));
     // OpenSSH 9.8 起认证日志出自 sshd-session 进程
     let child = Command::new("journalctl")
@@ -151,16 +163,17 @@ fn spawn_sshd_journal(agent_id: String, sink: EventSink) -> (Option<Child>, Arc<
             let Some(entry) = JournalEntry::parse(&line) else {
                 continue;
             };
-            let Some((mut rec, failure)) = parse_sshd(&entry.message) else {
+            let Some((mut rec, failure)) = trusted_sshd(&entry) else {
                 continue;
             };
-            // 只有内核凭据证明出自 root 身份 sshd 的认证成功日志，才拿来给会话进程打登录归属
-            if !failure
-                && let Some(pid) = entry.sshd_pid()
-                && let Some(login) = sshsession::parse_accepted(&entry.message)
-            {
-                sshsession::accepted(pid, login.clone());
-                rec.login = Some(login);
+            if !failure {
+                if let Some(pid) = entry.sshd_pid()
+                    && let Some(login) = sshsession::parse_accepted(&entry.message)
+                {
+                    sshsession::accepted(pid, login.clone());
+                    rec.login = Some(login);
+                }
+                remember(&seen, &rec);
             }
             if !sink.send(auth_event(&agent_id, &rec, failure)) {
                 break;
@@ -203,6 +216,20 @@ impl JournalEntry {
         let sshd = self.comm == "sshd" || self.comm == "sshd-session";
         (self.uid == Some(0) && sshd).then_some(self.pid?)
     }
+}
+
+/// 按内核凭据决定是否采信一条 sshd 认证日志，返回 (记录, 是否失败)。
+/// 一律要求 `_UID == 0`，本机低权限用户 logger -t sshd 伪造不了。
+/// 失败只看 _UID：爆破时预认证 sshd-session 退出得快，journald 积压时读不到 _COMM，
+/// 再要求 _COMM 会丢真实失败，而 journal 活着时 btmp 的 ssh:* 失败已整体让给 journal，补不回来。
+/// 成功还要 _COMM 是 sshd 本身：它会压掉对应 wtmp、给会话打归属，root 下 logger 伪造也不行；
+/// 读不到 _COMM 的真实成功交给 wtmp 报
+fn trusted_sshd(entry: &JournalEntry) -> Option<(LoginRecord, bool)> {
+    if entry.uid != Some(0) {
+        return None;
+    }
+    let (rec, failure) = parse_sshd(&entry.message)?;
+    (failure || entry.sshd_pid().is_some()).then_some((rec, failure))
 }
 
 /// 每行最多保留 16 KiB；超限后排到换行，不能把截断前缀当作完整认证日志。
@@ -280,6 +307,38 @@ struct LoginRecord {
     line: String,
     /// 核对过出处的 sshd 认证成功：认证方式与公钥指纹，事件里写成 login_session
     login: Option<sshsession::Login>,
+}
+
+/// 记下 journal 报过的 SSH 成功登录，留给 wtmp 那边对
+fn remember(seen: &Seen, rec: &LoginRecord) {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= MAX_JOURNAL_SEEN {
+        seen.remove(0);
+    }
+    seen.push((rec.user.clone(), rec.host.clone(), Instant::now()));
+}
+
+/// wtmp/btmp 这条记录 journal 是否已经报过。journal 只订了 sshd，只认 sshd 写的：
+/// btmp 里 sshd 记失败登录时 ut_line 固定是 `ssh:notty`；wtmp 里 sshd 的会话记录 ut_line 是 pts/N，
+/// 与 telnet、mosh 分不开，按 journal 刚报过的同一用户、同一来源认，对上一条消掉一条。
+/// 对不上（UseDNS 让 wtmp 记成主机名之类）宁可重报，不漏报
+fn covered_by_journal(rec: &LoginRecord, failure: bool, seen: &Seen) -> bool {
+    if rec.host.is_empty() {
+        return false;
+    }
+    if failure {
+        return rec.line.starts_with("ssh:");
+    }
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    seen.retain(|(_, _, at)| at.elapsed() < JOURNAL_SEEN_TTL);
+    let Some(i) = seen
+        .iter()
+        .position(|(user, host, _)| *user == rec.user && *host == rec.host)
+    else {
+        return false;
+    };
+    seen.remove(i);
+    true
 }
 
 /// 有界读取完整记录；inode 更换或文件缩短时从头读取当前文件。
@@ -449,6 +508,44 @@ mod tests {
         assert!(JournalEntry::parse("not json").is_none());
     }
 
+    /// 失败只认 _UID=0（_COMM 可能因 sshd-session 已退出而缺失）；成功还要 _COMM 是 sshd
+    #[test]
+    fn trusted_sshd_requires_comm_only_for_success() {
+        let entry = |msg: &str, uid: &str, comm: &str| {
+            let line = serde_json::json!({
+                "MESSAGE": msg,
+                "_PID": "4242",
+                "_UID": uid,
+                "_COMM": comm,
+            })
+            .to_string();
+            JournalEntry::parse(&line).unwrap()
+        };
+        let failed = "Failed password for root from 6.6.6.6 port 1 ssh2";
+        let accepted = "Accepted password for root from 6.6.6.6 port 1 ssh2";
+
+        assert!(
+            trusted_sshd(&entry(failed, "1000", "sshd")).is_none(),
+            "非 root 伪造的失败不认"
+        );
+        let (rec, failure) =
+            trusted_sshd(&entry(failed, "0", "")).expect("读不到 _COMM 的真实失败照收");
+        assert!(failure);
+        assert_eq!(rec.host, "6.6.6.6");
+        assert!(trusted_sshd(&entry(failed, "0", "sshd-session")).is_some());
+
+        assert!(trusted_sshd(&entry(accepted, "0", "sshd")).is_some_and(|(_, f)| !f));
+        assert!(
+            trusted_sshd(&entry(accepted, "0", "logger")).is_none(),
+            "root 下 logger 伪造的成功不能压 wtmp"
+        );
+        assert!(
+            trusted_sshd(&entry(accepted, "0", "")).is_none(),
+            "读不到 _COMM 的成功留给 wtmp"
+        );
+        assert!(trusted_sshd(&entry(accepted, "1000", "sshd")).is_none());
+    }
+
     #[test]
     fn sshd_user_cannot_spoof_source() {
         let (r, _) =
@@ -582,6 +679,58 @@ mod tail_bounds_tests {
         file.write_all(&row[100..]).unwrap();
         assert_eq!(read_new(&mut tail).unwrap().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod journal_cover_tests {
+    use super::*;
+
+    fn rec(user: &str, host: &str, line: &str) -> LoginRecord {
+        LoginRecord {
+            user: user.into(),
+            host: host.into(),
+            line: line.into(),
+            login: None,
+        }
+    }
+
+    /// journal 只覆盖 sshd：xrdp、telnet、mosh 这些带远端地址的记录照报，sshd 的才跳过
+    #[test]
+    fn only_sshd_records_are_left_to_journal() {
+        let seen: Seen = Default::default();
+        // btmp：sshd 的失败固定记 ssh:notty，login(1)（telnet）的失败记真实终端
+        assert!(covered_by_journal(
+            &rec("root", "1.2.3.4", "ssh:notty"),
+            true,
+            &seen
+        ));
+        assert!(!covered_by_journal(
+            &rec("root", "1.2.3.4", "pts/3"),
+            true,
+            &seen
+        ));
+        // wtmp：journal 没报过的远程登录（xrdp、mosh、telnet）照报
+        assert!(!covered_by_journal(
+            &rec("alice", "10.0.0.9", ":10"),
+            false,
+            &seen
+        ));
+        // journal 报过的 SSH 登录，wtmp 里同一用户同一来源的那条跳过一次
+        remember(&seen, &rec("bob", "10.0.0.7", "sshd"));
+        assert!(covered_by_journal(
+            &rec("bob", "10.0.0.7", "pts/0"),
+            false,
+            &seen
+        ));
+        assert!(
+            !covered_by_journal(&rec("bob", "10.0.0.7", "pts/1"), false, &seen),
+            "一条 journal 只消一条 wtmp"
+        );
+        assert!(
+            !covered_by_journal(&rec("bob", "", "tty1"), false, &seen),
+            "本地登录照报"
+        );
     }
 }
 

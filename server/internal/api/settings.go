@@ -82,6 +82,9 @@ func decodeTarget(w http.ResponseWriter, r *http.Request) (notify.Target, bool) 
 		if u, err := url.Parse(raw); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			http.Error(w, "地址必须是 http(s) 链接："+raw, http.StatusBadRequest)
 			return t, false
+		} else if host := strings.ToLower(u.Hostname()); host == "169.254.169.254" || host == "100.100.100.200" || host == "metadata.google.internal" {
+			http.Error(w, "禁止配置云元数据地址："+raw, http.StatusBadRequest)
+			return t, false
 		}
 	}
 	if t.MinSeverity < 0 || t.MinSeverity > 5 {
@@ -106,7 +109,7 @@ func mapAISettings(mux *http.ServeMux, db *ent.Client, ai *aiconf.Store, sqlDB *
 		}
 		c, err := ai.Preview(r.Context(), p.Patch)
 		if err != nil {
-			http.Error(w, "模型配置无效", http.StatusBadRequest)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if p.ProviderID != "" {
@@ -146,7 +149,7 @@ func mapAISettings(mux *http.ServeMux, db *ent.Client, ai *aiconf.Store, sqlDB *
 		}
 		if err := ai.Save(r.Context(), p); err != nil {
 			code := http.StatusInternalServerError
-			if errors.Is(err, aiconf.ErrNoVault) || p.Check() != nil {
+			if errors.Is(err, aiconf.ErrNoVault) || errors.Is(err, aiconf.ErrKeyReuse) || p.Check() != nil {
 				code = http.StatusBadRequest
 			}
 			http.Error(w, err.Error(), code)
@@ -195,6 +198,10 @@ func mapAISettings(mux *http.ServeMux, db *ent.Client, ai *aiconf.Store, sqlDB *
 				return
 			}
 			reply = msg.Content
+			// 只给 16 token：思考没关掉就一个字的正文都没有，不说明就只剩一个空的「成功」
+			if msg.Truncated() != nil && strings.TrimSpace(reply) == "" {
+				reply = "模型已连通，但回复被截断且没有正文，可能是思考没关掉，请检查思考设置"
+			}
 		case "vt":
 			if c.VTKey == "" {
 				http.Error(w, "没有填写 VirusTotal key", http.StatusBadRequest)
@@ -262,7 +269,7 @@ func changedFields(p aiconf.Patch) string {
 			out = append(out, name)
 		}
 	}
-	for name, k := range map[string]*string{"apiKey": p.APIKey, "vtKey": p.VTKey, "abuseCHKey": p.AbuseCHKey} {
+	for name, k := range map[string]*string{"apiKey": p.APIKey, "vtKey": p.VTKey, "abuseCHKey": p.AbuseCHKey, "threatBookKey": p.ThreatBookKey} {
 		if k != nil {
 			out = append(out, name+map[bool]string{true: "（清空）", false: "（设置）"}[*k == ""])
 		}

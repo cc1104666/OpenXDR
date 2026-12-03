@@ -41,8 +41,6 @@ const (
 	FieldRole = "role"
 	// FieldState holds the string denoting the state field in the database.
 	FieldState = "state"
-	// FieldApprovedAt holds the string denoting the approved_at field in the database.
-	FieldApprovedAt = "approved_at"
 	// FieldReason holds the string denoting the reason field in the database.
 	FieldReason = "reason"
 	// FieldCommandID holds the string denoting the command_id field in the database.
@@ -55,6 +53,10 @@ const (
 	FieldEndedAt = "ended_at"
 	// FieldLiftedBy holds the string denoting the lifted_by field in the database.
 	FieldLiftedBy = "lifted_by"
+	// FieldDecidedBy holds the string denoting the decided_by field in the database.
+	FieldDecidedBy = "decided_by"
+	// FieldApprovedAt holds the string denoting the approved_at field in the database.
+	FieldApprovedAt = "approved_at"
 	// FieldReviews holds the string denoting the reviews field in the database.
 	FieldReviews = "reviews"
 	// Table holds the table name of the containment in the database.
@@ -77,13 +79,14 @@ var Columns = []string{
 	FieldSourceAssetID,
 	FieldRole,
 	FieldState,
-	FieldApprovedAt,
 	FieldReason,
 	FieldCommandID,
 	FieldLiftCommandID,
 	FieldExpiresAt,
 	FieldEndedAt,
 	FieldLiftedBy,
+	FieldDecidedBy,
+	FieldApprovedAt,
 	FieldReviews,
 }
 
@@ -116,6 +119,7 @@ const (
 	RoleSource Role = "source"
 	RoleVictim Role = "victim"
 	RoleHost   Role = "host"
+	RoleEdge   Role = "edge"
 )
 
 func (r Role) String() string {
@@ -125,7 +129,7 @@ func (r Role) String() string {
 // RoleValidator is a validator for the "role" field enum values. It is called by the builders before save.
 func RoleValidator(r Role) error {
 	switch r {
-	case RoleSource, RoleVictim, RoleHost:
+	case RoleSource, RoleVictim, RoleHost, RoleEdge:
 		return nil
 	default:
 		return fmt.Errorf("containment: invalid enum value for role field: %q", r)
@@ -137,17 +141,16 @@ type State string
 
 // State values.
 const (
-	StatePending         State = "pending"
-	StateActive          State = "active"
-	StateExpired         State = "expired"
-	StateExecuted        State = "executed"
-	StateLifted          State = "lifted"
-	StateHeld            State = "held"
-	StateSkipped         State = "skipped"
-	StateFailed          State = "failed"
-	StateProposed        State = "proposed"
-	StateRejected        State = "rejected"
-	StateProposalExpired State = "proposal_expired"
+	StatePending  State = "pending"
+	StateActive   State = "active"
+	StateExpired  State = "expired"
+	StateExecuted State = "executed"
+	StateLifted   State = "lifted"
+	StateHeld     State = "held"
+	StateSkipped  State = "skipped"
+	StateFailed   State = "failed"
+	StateProposed State = "proposed"
+	StateDeclined State = "declined"
 )
 
 func (s State) String() string {
@@ -157,7 +160,7 @@ func (s State) String() string {
 // StateValidator is a validator for the "state" field enum values. It is called by the builders before save.
 func StateValidator(s State) error {
 	switch s {
-	case StatePending, StateActive, StateExpired, StateExecuted, StateLifted, StateHeld, StateSkipped, StateFailed, StateProposed, StateRejected, StateProposalExpired:
+	case StatePending, StateActive, StateExpired, StateExecuted, StateLifted, StateHeld, StateSkipped, StateFailed, StateProposed, StateDeclined:
 		return nil
 	default:
 		return fmt.Errorf("containment: invalid enum value for state field: %q", s)
@@ -237,11 +240,6 @@ func ByState(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldState, opts...).ToFunc()
 }
 
-// ByApprovedAt orders the results by the approved_at field.
-func ByApprovedAt(opts ...sql.OrderTermOption) OrderOption {
-	return sql.OrderByField(FieldApprovedAt, opts...).ToFunc()
-}
-
 // ByReason orders the results by the reason field.
 func ByReason(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldReason, opts...).ToFunc()
@@ -270,6 +268,16 @@ func ByEndedAt(opts ...sql.OrderTermOption) OrderOption {
 // ByLiftedBy orders the results by the lifted_by field.
 func ByLiftedBy(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldLiftedBy, opts...).ToFunc()
+}
+
+// ByDecidedBy orders the results by the decided_by field.
+func ByDecidedBy(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDecidedBy, opts...).ToFunc()
+}
+
+// ByApprovedAt orders the results by the approved_at field.
+func ByApprovedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldApprovedAt, opts...).ToFunc()
 }
 
 // ByReviews orders the results by the reviews field.

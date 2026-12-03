@@ -1,7 +1,14 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
 services:
   nats:
     image: nats:2.11-alpine
     command: ["--config", "/etc/nats/openxdr.conf", "--http_port", "8222"]
+    logging: *default-logging
     volumes:
       - natsdata:/data
       - ./deploy/nats.conf:/etc/nats/openxdr.conf:ro
@@ -11,6 +18,7 @@ services:
 
   postgres:
     image: postgres:16-alpine
+    logging: *default-logging
     environment:
       POSTGRES_USER: openxdr
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-openxdr}
@@ -24,6 +32,7 @@ services:
 
   server:
     stop_grace_period: 30s  # 停机时等进行中的定时任务把运行记成 interrupted，交给接手的节点重跑；Docker 默认只给 10 秒
+    logging: *default-logging
     build:
       context: .
       dockerfile: server/Dockerfile
@@ -52,6 +61,12 @@ services:
       AI_API_KEY: ${AI_API_KEY:-}
       # Pi 对话与预设任务：留空则不启用，与模型端点共用 AI_BASE_URL / AI_API_KEY
       PI_MODEL: ${PI_MODEL:-}
+      # Pi 每次模型调用的输出上限；模型服务不接受这么大时调小
+      PI_MAX_OUTPUT_TOKENS: ${PI_MAX_OUTPUT_TOKENS:-32768}
+      # 模型的上下文窗口（token），0 用默认值；按模型服务的实际上限设置
+      PI_CONTEXT_WINDOW: ${PI_CONTEXT_WINDOW:-0}
+      # AI 写给人看的时间按此时区换算（证据一律是 UTC）
+      DISPLAY_TZ: ${DISPLAY_TZ:-Asia/Shanghai}
       # 自部署 vLLM 且模型名是路径（如 /model）时设 true，后台短输出才能关掉思考
       AI_TEMPLATE_NO_THINKING: ${AI_TEMPLATE_NO_THINKING:-false}
       # 每组近 24 小时 Pi 用量上限（输入加输出 token），0 不限
@@ -61,6 +76,9 @@ services:
       SANDBOX_KEY: ${SANDBOX_KEY:-}
       SANDBOX_CA_FILE: ${SANDBOX_CA_FILE:-}
       # 首次启动的 admin 密码；不设则随机生成并打印在 server 日志里
+      THREATBOOK_API_KEY: ${THREATBOOK_API_KEY:-}
+      THREATBOOK_PER_MINUTE: ${THREATBOOK_PER_MINUTE:-5}
+      THREATBOOK_PER_DAY: ${THREATBOOK_PER_DAY:-100}
       ABUSE_CH_AUTH_KEY: ${ABUSE_CH_AUTH_KEY:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       # 告警通知：留空不推送。格式 generic / dingtalk / feishu / wecom
@@ -72,6 +90,8 @@ services:
       WEBHOOK_MIN_SEVERITY: ${WEBHOOK_MIN_SEVERITY:-0}
       # syslog 接入：留空不启用，如 ":514"（记得同时映射端口）
       SYSLOG_ADDR: ${SYSLOG_ADDR:-}
+      # 受信 syslog 转发器（逗号分隔 IP/CIDR）：从这些地址来的报文按报文 hostname 归属资产
+      SYSLOG_TRUSTED_RELAYS: ${SYSLOG_TRUSTED_RELAYS:-}
       # 响应处置：结束进程 / 主机隔离
       RESPONSE_ENABLED: ${RESPONSE_ENABLED:-false}
       # 指令签名私钥（gencerts 生成的 command-signing.key），开了 RESPONSE_ENABLED 必须配
@@ -82,8 +102,8 @@ services:
       AUTO_RESPONSE_ENABLED: ${AUTO_RESPONSE_ENABLED:-false}
       AUTO_RESPONSE_EXEMPT: ${AUTO_RESPONSE_EXEMPT:-}
       # 自主响应：确定性信号命中直接遏制（来源按处置等级隔离、受害方封锁来源），默认关闭；SCOPE=lab 只处置实验等级来源
-      CONTAINMENT_ENABLED: ${CONTAINMENT_ENABLED:-false}
-      CONTAINMENT_SCOPE: ${CONTAINMENT_SCOPE:-lab}
+      CONTAINMENT_ENABLED: ${CONTAINMENT_ENABLED:-}
+      CONTAINMENT_SCOPE: ${CONTAINMENT_SCOPE:-}
       # 原始事件保留天数
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
       # 生产采集端必须使用 mTLS；三项同时设置才启用
@@ -117,6 +137,7 @@ services:
 
   deception:
     profiles: [dygk]
+    logging: *default-logging
     build:
       context: .
       dockerfile: integrations/dygk/Dockerfile
@@ -145,12 +166,16 @@ services:
     stop_grace_period: 30s
 
   web:
+    logging: *default-logging
     build:
       context: ./web
       args:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+    # nginx 只在启动时解析一次 server：server 重建后 web 跟着重启（须执行不带服务名的 docker compose up -d）
     depends_on:
-      - server
+      server:
+        condition: service_started
+        restart: true
     ports:
       - "5173:80"
 

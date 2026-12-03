@@ -116,7 +116,7 @@ func EventAI(db *ent.Client, conn *sql.DB, llm *triage.LLM) http.Handler {
 		return aijob.Key{Kind: "explain", Subject: r.PathValue("id"), Variant: explainVariant(r.URL.Query().Get("lang")), Owner: auth.From(r.Context()).ID.String()}
 	}
 	mux.HandleFunc("GET /api/events/{id}/explain", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := requireScope(w, r, db, "viewer"); !ok {
+		if _, _, _, ok := load(w, r); !ok {
 			return
 		}
 		j, err := aijob.Latest(r.Context(), db, key(r))
@@ -166,6 +166,9 @@ func EventAI(db *ent.Client, conn *sql.DB, llm *triage.LLM) http.Handler {
 			reply, err := llm.Chat(ctx, []triage.Message{{Role: "system", Content: system}, {Role: "user", Content: user}}, nil)
 			if err != nil {
 				return nil, fmt.Errorf("模型调用失败：%w", err)
+			}
+			if err := reply.Truncated(); err != nil {
+				return nil, err
 			}
 			parsed, err := eventai.Parse(reply.Content, groups)
 			if err != nil {

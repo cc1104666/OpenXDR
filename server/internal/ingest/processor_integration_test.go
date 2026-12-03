@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,7 +23,31 @@ import (
 	"openxdr/server/internal/intel"
 	"openxdr/server/internal/sigma"
 	"openxdr/server/internal/suppress"
+	"openxdr/server/internal/temporal"
 )
+
+var (
+	migratedMu        sync.Mutex
+	migratedDSN       string
+	loadRepoRulesOnce = sync.OnceValues(func() (*temporal.Store, error) {
+		root := filepath.Join("..", "..", "..")
+		store := &temporal.Store{}
+		if err := store.Reload(filepath.Join(root, "rules"), filepath.Join(root, "temporal-rules")); err != nil {
+			return nil, err
+		}
+		return store, nil
+	})
+)
+
+// repoTemporalStore 只读加载一次仓库全量规则快照，避免重放子用例重复编译上千条规则。
+func repoTemporalStore(t *testing.T) *temporal.Store {
+	t.Helper()
+	store, err := loadRepoRulesOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
 
 func testProcessor(t *testing.T) (*Processor, *ent.Client, *sql.DB) {
 	t.Helper()
@@ -36,16 +61,40 @@ func testProcessor(t *testing.T) (*Processor, *ent.Client, *sql.DB) {
 	}
 	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	ctx := context.Background()
-	if err := eventpart.Migrate(ctx, client, db); err != nil {
-		t.Fatal(err)
+	migratedMu.Lock()
+	needMigrate := migratedDSN != dsn
+	if needMigrate {
+		if err := eventpart.Migrate(ctx, client, db); err != nil {
+			migratedMu.Unlock()
+			t.Fatal(err)
+		}
+		if err := EnsureSchema(ctx, db); err != nil {
+			migratedMu.Unlock()
+			t.Fatal(err)
+		}
+		// 首次建库清表用 TRUNCATE CASCADE 清掉其他包遗留的外键记录；后续子用例改用 DELETE 避免每次重建上百个分区/索引文件。
+		if _, err := db.Exec(`TRUNCATE assetmap_queue, alert_dedup_state, alerts, events, assets, temporal_matches, lateral_evidence, temporal_candidates,
+			temporal_evaluation_gaps, temporal_detections, identity_observations, identity_local_snapshots, auth_events, auth_attempt_closures CASCADE`); err != nil {
+			migratedMu.Unlock()
+			t.Fatal(err)
+		}
+		migratedDSN = dsn
 	}
-	if err := EnsureSchema(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	// 派生表不再有指向 events 的外键，TRUNCATE events CASCADE 带不走它们，要点名清
-	if _, err := db.Exec(`TRUNCATE assetmap_queue, alert_dedup_state, alerts, events, assets, temporal_matches, lateral_evidence, temporal_candidates,
- temporal_evaluation_gaps, temporal_detections, identity_observations, identity_local_snapshots CASCADE`); err != nil {
-		t.Fatal(err)
+	migratedMu.Unlock()
+	if !needMigrate {
+		if _, err := eventpart.EnsureDays(ctx, db, eventpart.Parent, eventpart.Today(), eventpart.PremakeDays); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range []string{
+			"assetmap_queue", "alert_dedup_state", "temporal_matches", "lateral_evidence",
+			"temporal_candidates", "temporal_evaluation_gaps", "temporal_detections",
+			"identity_observations", "identity_local_snapshots", "auth_attempt_closures", "auth_events",
+			"alerts", "events", "commands", "suppressions", "process_baselines", "assets",
+		} {
+			if _, err := db.ExecContext(ctx, `DELETE FROM `+table); err != nil {
+				t.Fatalf("清空 %s: %v", table, err)
+			}
+		}
 	}
 	rules := sigma.LoadDir(t.TempDir())
 	return &Processor{DB: db, Rules: rules, Suppress: suppress.New(client, 0), Intel: intel.New(client, 0), DedupWindow: time.Hour}, client, db
@@ -339,5 +388,76 @@ func TestTemporalMatchRollsBackWithAlert(t *testing.T) {
 	}
 	if n, err := client.Alert.Query().Count(ctx); err != nil || n != 1 {
 		t.Fatalf("恢复后应能重试生成告警: %d %v", n, err)
+	}
+}
+
+// 研判之后同指纹并进来的命中要记成新证据，否则事件既不重研判、也进不了良性结案
+func TestDedupHitAfterTriageMarksEvidence(t *testing.T) {
+	p, client, db := testProcessor(t)
+	defer client.Close()
+	defer db.Close()
+	ctx := context.Background()
+	dir := t.TempDir()
+	rule := `title: Test
+id: 22222222-2222-4222-8222-222222222222
+status: test
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|contains: evil-marker
+  condition: selection
+level: high
+`
+	if err := os.WriteFile(filepath.Join(dir, "rule.yml"), []byte(rule), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.Rules = sigma.LoadDir(dir)
+	now := time.Now()
+	base := Envelope{Version: EnvelopeVersion, PartitionKey: "asset-a", ClassUID: 1007, Source: "agent", AssetOS: "linux", Raw: json.RawMessage(`{"process":{"cmd_line":"evil-marker"}}`)}
+	send := func(n string, ts time.Time) {
+		e := base
+		e.ID = StableID(t.Name(), n)
+		e.Timestamp = ts
+		if err := p.Process(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send("1", now.Add(-10*time.Minute))
+	a, err := client.Alert.Query().Only(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	triaged := now.Add(-5 * time.Minute)
+	inc, err := client.Incident.Create().SetGraph(json.RawMessage(`{}`)).SetStatus("triaged").SetTriagedAt(triaged).Save(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = db.Exec(`UPDATE alerts SET incident_id=NULL WHERE incident_id=$1`, inc.ID)
+		_, _ = db.Exec(`DELETE FROM incidents WHERE id=$1`, inc.ID)
+	})
+	if err := client.Alert.UpdateOne(a).SetIncidentID(inc.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	send("2", now.Add(-7*time.Minute))
+	if got := client.Incident.GetX(ctx, inc.ID); got.EvidenceAt != nil {
+		t.Fatalf("研判前的命中不算新证据，evidence_at=%v", got.EvidenceAt)
+	}
+	send("3", now)
+	got := client.Incident.GetX(ctx, inc.ID)
+	if got.EvidenceAt == nil || !got.EvidenceAt.After(triaged) {
+		t.Fatalf("研判后的命中应刷新 evidence_at，实际 %v", got.EvidenceAt)
+	}
+	if n := client.Alert.GetX(ctx, a.ID).Count; n != 3 {
+		t.Fatalf("三次命中应合并成 count=3，实际 %d", n)
+	}
+	// 首次研判进行中（还是 open）并进来的命中也要记：落库的 triaged_at 是开始时刻，研判没看过它
+	started := time.Now()
+	client.Incident.UpdateOneID(inc.ID).SetStatus("open").ClearTriagedAt().SetTriageStartedAt(started).SetEvidenceAt(started.Add(-time.Minute)).ExecX(ctx)
+	send("4", now.Add(time.Second))
+	if got := client.Incident.GetX(ctx, inc.ID); got.EvidenceAt == nil || got.EvidenceAt.Before(started) {
+		t.Fatalf("首次研判期间的命中应刷新 evidence_at，实际 %v", got.EvidenceAt)
 	}
 }

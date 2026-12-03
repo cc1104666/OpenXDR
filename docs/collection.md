@@ -71,7 +71,7 @@ server 原样落库）；sensor 与 syslog 的归一化在 **server 侧**完成�
 
 | 路径 | 机制 | 前提 | 证据 |
 |---|---|---|---|
-| eBPF | tracepoint `sched_process_exec`（启动）+ `sched_process_exit`（退出），内核直接给路径 | `--features ebpf` + root | `collector/linux.rs`、`agent/ebpf/src/main.rs` |
+| eBPF | tracepoint `sched_process_exec`（启动）+ `sched_process_exit`（退出），内核直接给路径；`sys_exit_dup*` 报标准输入输出被覆盖 | `--features ebpf` + root | `collector/linux.rs`、`agent/ebpf/src/main.rs` |
 | netlink | proc connector，订阅 `PROC_EVENT_FORK`/`EXEC`/`EXIT`；fork 仅用于血缘登记不上报 | CAP_NET_ADMIN + 初始 pid 命名空间 | `collector/netlink.rs:20-24` |
 | 轮询 | 每秒进程表快照 diff，新 pid 报启动、消失 pid 报退出 | 无 | `collector/poll.rs` |
 
@@ -82,8 +82,16 @@ server 原样落库）；sensor 与 syslog 的归一化在 **server 侧**完成�
 - **命名空间检测**：netlink 启动前检查 `/proc/self/ns/pid` inode 是否为初始
   pid ns（4026531836），容器/WSL2 中直接拒绝启动并回落轮询——宁可弱采集
   也不产假数据（`netlink.rs:32-58`）。eBPF 路径**无**此检测
-- **短命进程**：eBPF/netlink 在事件路径上从 /proc 补全 cmdline/ppid，进程已退场
-  就只报 pid、字段留空，事件本身不丢（`linux.rs`、`netlink.rs:148-167`）；
+- **短命进程**：eBPF 路径在内核里、exec 那一刻就把命令行、父进程与属主抓下来，不怕进程已退场：
+  `syscalls:sys_enter_execve(at)` 读用户态 argv（以 0 分隔紧凑存放，抓 1~2 KiB，超出在命令行末尾标「…」），按线程号暂存，
+  `sched_process_exec` 用 old_pid 取走并入事件；`sched_process_fork` 在父进程上下文里记下「子 → 父」（这个 tracepoint 的布局随内核变：
+  6.1 的 child_pid 在偏移 44，7.0 的 comm 改成 __data_loc 后在 20，偏移由用户态读本机 format 填进 `FORK_LAYOUT`）；属主取 exec 时的 uid。
+  父进程记的是**最近一个 exec 过的祖先**：fork 了还没 exec 的进程（子 shell、runc 的中间进程）与 fork 它的进程是同一个映像，
+  用户态从不登记它，照实记下的话 docker 健康检查这类进程两成到五成查不到父进程名（2026-11-09 上线首版时实测）。
+  2026-11-09 之前命令行与父进程是用户态收到事件后才读 /proc，事件在 perf 缓冲里排上几百毫秒到一秒，
+  生产上 1%~28% 的启动事件因此既没命令行也没父进程——恰恰是 `curl … | sh`、`id`、`whoami` 这类攻击动作。
+  各钩子独立降级，挂不上就回到读 /proc。exec 事件带命令行后有 2 KiB 多，perf 缓冲每 CPU 给 32 页。
+  netlink 路径（非 eBPF 构建）仍在事件路径上读 /proc，短命进程照旧可能缺字段（`netlink.rs:148-167`）；
   轮询路径明确会漏 1 秒内启动又退出的进程（`poll.rs`），且 WSL2 实测
   捕到的短命进程多为空 cmdline"鬼影"（扫描间隔内进程已退场，/proc 读不到）——
   轮询兜底下进程类规则基本无法命中，这是环境性降级，不是规则问题
@@ -107,7 +115,9 @@ server 原样落库）；sensor 与 syslog 的归一化在 **server 侧**完成�
   Proxmox 的 LXC 容器（`/lxc/<VMID>`、`lxc.payload.<VMID>`）与 QEMU 虚拟机进程（`qemu.slice/<VMID>.scope`）、
   systemd-nspawn，事件里写成 `container: {runtime, uid, name}`。名字读 docker 容器配置与
   `/etc/pve/lxc|qemu-server/<VMID>.conf`，读不到只给 ID。agent 必须跑在宿主机的 cgroup 命名空间里
-  （systemd 服务即是；放进容器跑要 `--cgroupns=host`），否则看到的是相对路径
+  （systemd 服务即是；放进容器跑要 `--cgroupns=host`），否则看到的是相对路径。
+  LXC 里的进程事件，server 归到与 LXC 同名、未下线的纳管资产上（宿主机记在 `observed_by.asset_id`，`grpcsvc/guest.go`）：
+  容器里自己的 agent 多半加载不了 eBPF，宿主机的 eBPF 采得更全，归到 LXC 自己名下，研判、处置等级与关联才对得上
 - **容器健康检查**（`mod.rs` 的 `healthcheck_of`，仅 Linux）：dockerd 每隔几秒在容器里执行一次 HEALTHCHECK，
   `nc -z`、`/dev/tcp` 探测这类命令天天误中规则。agent 读容器配置 `/var/lib/docker/containers/<ID>/config.v2.json` 的
   `Config.Healthcheck.Test`，按 dockerd 的执行方式还原命令行（`["CMD", 参数…]` 直接执行；`["CMD-SHELL", 命令]` 在
@@ -119,8 +129,23 @@ server 原样落库）；sensor 与 syslog 的归一化在 **server 侧**完成�
   命令行被截断或经 shebang 脚本改写了 argv（`CMD` 写法直接执行脚本时）、fork 不 exec 的子 shell 再拉起的进程，都照常告警。
   server 怎么用这个标记见 [检测链路 · 容器健康检查](detection.md#容器健康检查)
 - **username**：eBPF/netlink 路径从 `/proc/<pid>/status` 读 real uid，
-  再查 `/etc/passwd` 解析成用户名（结果带缓存）；passwd 查不到退化为
-  uid 数字串，与轮询路径一致（`mod.rs:185` `username_of`）
+  再查 `/etc/passwd` 解析成用户名（结果按文件身份与 uid 缓存）；passwd 查不到退化为
+  uid 数字串，与轮询路径一致（`mod.rs` 的 `username_of`）。容器进程的启动事件改按容器自己的
+  `/proc/<pid>/root/etc/passwd` 解析：同一个 uid 在镜像里和宿主机上常常是两个用户
+- **exec 时补的事实**（`execfacts.rs`，启动事件，读不到就缺省）：
+  - `process.tty`：控制终端（`/proc/<pid>/stat` 的 tty_nr），如 `pts/0`；守护进程、cron、管道里的脚本没有
+  - 经 fd 执行（`fexecve`、`/proc/self/fd/N`）时内核记下的路径是 `/dev/fd/N`，`process.file.path` 改成
+    `/proc/<pid>/exe` 的真实目标：memfd 载荷是 `/memfd:名字 (deleted)`，runc 的自我克隆是
+    `/memfd:runc_cloned:/proc/self/exe (deleted)`，systemd-executor 是磁盘上的真实路径。读的时候进程可能已经又 exec 成了下一个程序（runc init 转去执行容器入口），
+    所以要 `/proc/<pid>/comm` 还是事件里的进程名才改；进程已退场、改了名（包括启动即 `prctl` 改名伪装的程序）就保留 fd 路径
+  - `process.file.upper_layer: true`：容器进程的程序在根 overlay 挂载的 upperdir 里，
+    即镜像里本来没有、运行时写入或改过（mountinfo 按挂载命名空间缓存）
+- **标准输入输出接到网络**（`stdiosock.rs`，仅 eBPF 构建）：`syscalls:sys_exit_dup / dup2 / dup3` 的返回值是 0~2 时，
+  用户态读 `/proc/<pid>/fd/<fd>` 看它是不是一条已连接的 TCP 套接字，在进程自己的 `/proc/<pid>/net/tcp(6)` 里查出两端，
+  报成 `activity_id: 99` 的进程事件，带 `stdio_socket: {fd, protocol}`、`src_endpoint`（本端）与 `dst_endpoint`（对端），
+  挂在进程启动时的 GUID 上。监听套接字、unix 套接字（systemd 把服务输出接到 journald）、回环连接不报；
+  同一进程同一条套接字只报一次。这是反弹 shell 的本质动作，`bash -i >& /dev/tcp/…`、python 的 `os.dup2` 都绕不开。
+  eBPF 的 pid 是初始 pid 命名空间里的，agent 也必须跑在初始命名空间（systemd 服务即是）
 
 ### 敏感文件监控（fswatch：fanotify 优先，inotify 兜底）
 
@@ -232,7 +257,19 @@ RPM 当前只支持清单，不支持漏洞匹配；Debian / Ubuntu 的 dpkg 清
 region（排除 OpenStack 的 EC2 兼容接口），其余厂商各自校验实例 ID 前缀，拿不准就不报。
 系统显示名由 `osinfo.rs` 按进程识别一次：Linux 读 os-release 的 `PRETTY_NAME`（麒麟、
 统信等国产发行版同规范，解析是纯函数、CI 可测），Windows 读注册表；拿不到就不带该键。
+Linux 另带本机容器的地址（`device.containers`，`hosted.rs`）：按 cgroup 认出容器，每个容器取一个进程，
+在临时线程里切进它的网络命名空间读网卡地址；和宿主机共用网络的（`--network host`、QEMU）跳过，
+同一命名空间的多个容器（K8s Pod）只读一次，最多 256 个。server 据此把图谱里容器的地址归到这台主机，
+不当成待纳管的设备。
 产出 class 5001，见 [事件模型](events.md#5001-设备清单)。
+
+### SSH 授权钥匙盘点（sshkeys，仅 Linux root）
+
+`sshkeys.rs` 以 root 读取本机 SSH 公钥授权配置并经独立 gRPC `ReportSSHKeys` 上报观测快照（非事实）：
+
+- 覆盖范围：`sshd -T` 解析出的 `AuthorizedKeysFile`（展开 `%h`、`%u`、`%U`、`%%`）、`/etc/passwd` 全部用户家目录，以及 `/etc/ssh/authorized_keys.d`；`AuthorizedKeysCommand` / `AuthorizedKeysCommandUser` 只记录配置文本上报，**绝不执行**
+- 最小暴露：本地解析 OpenSSH 授权行（含双引号感知选项与注释），校验公钥 wire 头后计算 `SHA256:<43位无填充base64>` 指纹（与 `login_session.key_fp` 同格式），只上报账号、路径、算法类型、指纹、注释与选项（`from=`、`command=`、`cert-authority` 等），**不上报公钥原文**；文件以 `O_NOFOLLOW` 普通文件校验打开，单文件上限 1 MiB
+- 触发机制：启动时扫描上报一次，之后将额外授权目录并入 `fswatch` 监控目标，命中 `authorized_keys` 相关路径变更时防抖 300ms 重扫上报，不另做轮询；非 root 运行或 Windows 构建跳过采集
 
 ## Windows 采集路径
 
@@ -399,7 +436,7 @@ region（排除 OpenStack 的 EC2 兼容接口），其余厂商各自校验实�
 
 关掉 `collapsePeriodic` 即恢复逐条上报。
 
-## sensor（全流量探针，仅 Linux）
+## sensor（全流量探针，Linux 与 Windows）
 
 ### 抓包后端
 
@@ -407,10 +444,17 @@ region（排除 OpenStack 的 EC2 兼容接口），其余厂商各自校验实�
 |---|---|---|---|
 | `afpacket`（默认） | AF_PACKET v3 mmap 零拷贝环（2MiB×64 块），`PACKET_FANOUT_HASH` 按流哈希多 worker，内核重组分片 | 任意 Linux | `capture/afpacket.rs:12-19,81-89,150-158` |
 | `afxdp` | XDP 程序按 rx_queue redirect 到 XSKMAP，**仅入向（RX）** | `--features xdp` + 驱动支持 | `capture/afxdp.rs:19,185`、`sensor/ebpf/src/main.rs:19-24` |
+| `pktmon`（Windows 唯一） | 系统自带 Packet Monitor 的实时包流 API（`Pktmonapi.dll`），只加网卡类数据源，同一个包按 `PktGroupId` 去重，截断 9000 字节；裸 IP 帧补以太网头。回调线程复制进 65536 深的有界队列，满了计丢包 | Windows 11 / Server 2022（2022-06 更新）以上 + 管理员 | `capture/pktmon.rs` |
 
 - `SENSOR_IFACE` 抓包网卡、`SENSOR_BACKEND` 选择后端（只认 `afpacket` / `afxdp`），`SENSOR_WORKERS` 决定并行度
   （afxdp 下 worker 号=网卡队列号）（`main.rs` `sensor`）
 - mTLS 变量与 agent 相同（`OPENXDR_CA/CERT/KEY`，`sensor/src/tls.rs`），三个必须同时配置
+- **Windows**：看的是本机自己的流量（主机级探针），不是镜像口全网流量——镜像口部署仍用 Linux。固定 1 个 worker；
+  `SENSOR_IFACE` 默认 `all`，否则填网卡名或描述里的一段。没有 systemd，启动时自己读 `%ProgramData%\OpenXDR\sensor.env`
+  （只认 `OPENXDR_` / `SENSOR_` 开头的键）。用的是系统已签名的组件，不装驱动、不需要证书；多会话，不影响管理员同时用
+  `pktmon.exe`。Windows 10、Server 2016/2019 没有这套公开 API，`openxdr-sensor interfaces` 与安装脚本会明确报不支持——
+  不退回未公开的 `PktmonStart`（结构靠逆向，且是全局单会话，会掐掉别人正在用的 pktmon），也不用 NdisCap（启停要把过滤驱动
+  绑进栈，会让主机网络暂停）。这些主机的连接与 DNS 可见性靠 agent 的 ETW 采集
 
 ### 接入、升级与抓包状态
 

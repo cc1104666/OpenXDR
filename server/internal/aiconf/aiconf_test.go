@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -220,7 +221,39 @@ func TestPreview(t *testing.T) {
 	if s.cached.Model != "console-model" {
 		t.Fatalf("预览改动了缓存: %+v", s.cached)
 	}
+	// 控制台保存的密钥不跟着换地址；地址没变、或同时给了新密钥（空串表示不用密钥）照常
+	if _, err := s.Preview(ctx, Patch{BaseURL: ptr("https://new-endpoint/v1")}); !errors.Is(err, ErrKeyReuse) {
+		t.Fatalf("换地址没给密钥应拒绝: %v", err)
+	}
+	if c, err := s.Preview(ctx, Patch{BaseURL: ptr("https://console/v1/")}); err != nil || c.APIKey != "console-key" {
+		t.Fatalf("地址没变应沿用密钥: %+v %v", c, err)
+	}
+	for _, key := range []string{"", "new-key"} {
+		if c, err := s.Preview(ctx, Patch{BaseURL: ptr("https://new-endpoint/v1"), APIKey: &key}); err != nil || c.APIKey != key {
+			t.Fatalf("同时给了密钥应放行: %+v %v", c, err)
+		}
+	}
 	if _, err := s.Preview(ctx, Patch{BaseURL: ptr("file:///etc/passwd")}); err == nil {
 		t.Fatal("非法地址应拒绝预览")
+	}
+}
+
+func TestThreatBookSecret(t *testing.T) {
+	v := newVault(t)
+	s := &Store{Vault: v, Default: Config{ThreatBookKey: "env-secret"}}
+	if got := s.merge(stored{}).ThreatBookKey; got != "env-secret" {
+		t.Fatal("默认密钥未生效")
+	}
+	if got := s.merge(stored{ThreatBookKey: seal(t, v, "console-secret", "threatBookKey")}).ThreatBookKey; got != "console-secret" {
+		t.Fatal("控制台密钥未解密")
+	}
+	if got := s.merge(stored{ThreatBookKey: &secret{}}).ThreatBookKey; got != "" {
+		t.Fatal("显式清空不能回退环境变量")
+	}
+	if err := (Patch{ThreatBookKey: ptr(strings.Repeat("k", 513))}).Check(); err == nil {
+		t.Fatal("超长密钥应拒绝")
+	}
+	if err := (Patch{Reset: []string{"threatBookKey"}}).Check(); err != nil {
+		t.Fatal(err)
 	}
 }

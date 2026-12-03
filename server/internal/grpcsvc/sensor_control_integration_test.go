@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,11 +20,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"openxdr/server/ent"
 	"openxdr/server/ent/asset"
-	"openxdr/server/internal/dedup"
+	"openxdr/server/ent/hook"
 	"openxdr/server/internal/enroll"
-	"openxdr/server/internal/intel"
-	"openxdr/server/internal/suppress"
 	"openxdr/server/internal/testdb"
 	"openxdr/server/pb"
 )
@@ -81,6 +81,19 @@ func TestSensorRegisterHealthUpgrade(t *testing.T) {
 	if resp.UpgradeSha256 != want || resp.UpgradePlatform != "linux-amd64" {
 		t.Fatalf("版本不同应下发升级：%+v", resp)
 	}
+	if resp.UpgradeSignature != nil {
+		t.Fatal("没放 .sig 时不应带发布签名")
+	}
+	sig := bytes.Repeat([]byte{9}, 64)
+	sigPath := filepath.Join(dir, "openxdr-sensor-linux-amd64.sig")
+	if err := os.WriteFile(sigPath, []byte(hex.EncodeToString(sig)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := srv.Register(ctxWithCN("sensor:gw01"), &pb.SensorRegisterRequest{
+		Hostname: "gw01", Version: "0.1.0", Arch: "x86_64", BinarySha256: "old",
+	}); err != nil || !bytes.Equal(r.UpgradeSignature, sig) {
+		t.Fatalf("有 .sig 时应随升级指示下发发布签名：%v %x", err, r.GetUpgradeSignature())
+	}
 	got := client.Asset.GetX(ctx, gw.ID)
 	if got.SensorVersion == nil || *got.SensorVersion != "0.1.0" || got.SensorSeen == nil || !got.LastSeen.Equal(agentSeen) {
 		t.Fatalf("应记探针版本与心跳、不刷新 agent 心跳：%+v", got)
@@ -98,6 +111,24 @@ func TestSensorRegisterHealthUpgrade(t *testing.T) {
 	tap := client.Asset.Query().Where(asset.HostnameEQ("tap01")).OnlyX(ctx)
 	if tap.AgentID != nil || len(tap.IPAddrs) != 1 || tap.Os == nil || *tap.Os != "linux" {
 		t.Fatalf("纯探针主机应建资产并登记地址：%+v", tap)
+	}
+
+	// Windows 探针：资产记 windows，按 windows 平台的安装包升级
+	winBinary := []byte("sensor-windows")
+	if err := os.WriteFile(filepath.Join(dir, "openxdr-sensor-windows-amd64.exe"), winBinary, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	winResp, err := srv.Register(ctxWithCN("sensor:win01"), &pb.SensorRegisterRequest{
+		Hostname: "win01", Os: "windows", Arch: "x86_64", BinarySha256: "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	winSum := sha256.Sum256(winBinary)
+	if winResp.UpgradePlatform != "windows-amd64" || winResp.UpgradeSha256 != hex.EncodeToString(winSum[:]) {
+		t.Fatalf("Windows 探针应按 windows 安装包升级：%+v", winResp)
+	}
+	if win := client.Asset.Query().Where(asset.HostnameEQ("win01")).OnlyX(ctx); win.Os == nil || *win.Os != "windows" {
+		t.Fatalf("Windows 探针的资产应记 windows：%+v", win)
 	}
 
 	stream := &fakeSensorDownload{ctx: ctx}
@@ -141,8 +172,10 @@ func TestSensorRegisterHealthUpgrade(t *testing.T) {
 func TestSensorFlowsIdentityAndInboundAttribution(t *testing.T) {
 	ctx, client := testdb.New(t)
 	gw := client.Asset.Create().SetHostname("gw01").SetOs("linux").SetIPAddrs([]string{"203.0.113.10"}).SaveX(ctx)
-	srv := &SensorServer{DB: client, DedupWindow: time.Hour, Rules: loadDNSRule(t),
-		Suppress: suppress.New(client, time.Hour), Intel: intel.New(client, time.Hour)}
+	srv := &SensorServer{
+		DB:     client,
+		Events: newTestBus(t, ctx, client, loadDNSRule(t), nil, nil, time.Hour),
+	}
 
 	stream := newFakeFlowStream(ctxWithCN("sensor:tap01"), []*pb.FlowBatch{{SensorId: "gw01"}})
 	if err := srv.ReportFlows(stream); status.Code(err) != codes.PermissionDenied {
@@ -155,7 +188,7 @@ func TestSensorFlowsIdentityAndInboundAttribution(t *testing.T) {
 			Ja3: "ja3-scan", TlsHandshakeOnly: true},
 		{SrcIp: "198.51.100.8", DstIp: "192.0.2.1", SrcPort: 40001, DstPort: 443, Protocol: 6, StartUnixNs: now},
 	}}
-	if err := srv.ingest(ctx, batch, dedup.New(time.Hour)); err != nil {
+	if err := srv.enqueue(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
 	events := client.Event.Query().AllX(ctx)
@@ -179,5 +212,50 @@ func TestSensorFlowsIdentityAndInboundAttribution(t *testing.T) {
 				t.Errorf("两头都不是纳管资产不应归属：%v", e.AssetID)
 			}
 		}
+	}
+}
+
+// 同一台主机的 agent 与探针首次注册撞在一起：只建一条资产
+func TestConcurrentFirstRegisterCreatesOneAsset(t *testing.T) {
+	ctx, client := testdb.New(t)
+	// 建资产前停一下，让各路注册都先查到「没有」再去建
+	client.Asset.Use(func(next ent.Mutator) ent.Mutator {
+		return hook.AssetFunc(func(hctx context.Context, m *ent.AssetMutation) (ent.Value, error) {
+			if m.Op().Is(ent.OpCreate) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			return next.Mutate(hctx, m)
+		})
+	})
+	agents := &Server{DB: client}
+	sensors := &SensorServer{DB: client}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, 8)
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := agents.Register(ctx, &pb.RegisterRequest{Hostname: "race01", Os: "linux"})
+			errs <- err
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := sensors.Register(ctx, &pb.SensorRegisterRequest{Hostname: "race01"})
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := client.Asset.Query().Where(asset.HostnameEQ("race01")).CountX(ctx); n != 1 {
+		t.Fatalf("并发首次注册应只建一条资产，实际 %d 条", n)
 	}
 }

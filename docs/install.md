@@ -58,7 +58,7 @@ curl -fsS https://<地址>/ -o /dev/null -w '%{http_code}\n'   # 自建 CA 时�
 3. **添加主机**：「资产 → 添加主机」选组，复制安装命令到主机上执行（Linux root / Windows 管理员）。agent 安装包已内置在 server 镜像里，
    之后升级 OpenXDR，在线 agent 会自动跟着升级。
 
-自部署 vLLM 若使用 `/model` 等路径型模型名，且测试连接返回空内容或资产标注被思考耗尽预算，可在 `.env` 设置 `AI_TEMPLATE_NO_THINKING=true`，执行 `docker compose up -d server` 重建服务端容器。此项不由控制台覆盖，只对请求关闭思考的调用生效；已识别模型沿用原协议。
+自部署 vLLM 若使用 `/model` 等路径型模型名，且测试连接返回空内容、资产标注被思考耗尽预算或 AI 会话回复被截断，可在 `.env` 设置 `AI_TEMPLATE_NO_THINKING=true`，执行 `docker compose up -d` 重建服务端容器。此项不由控制台覆盖，只对请求关闭思考的调用生效；已识别模型沿用原协议。
 
 ### 旧 Linux 内核的采集检查
 
@@ -139,3 +139,20 @@ DYGK 使用同一份 `.env` 和主启动命令：设置 `COMPOSE_PROFILES=dygk`�
 ThreatFox 与 URLhaus 需要 abuse.ch Auth-Key。可在「系统设置 → 外部情报查询」保存（需要
 `HOST_CREDENTIAL_KEY`），或在部署 `.env` 中设置 `ABUSE_CH_AUTH_KEY` 后重建 server 容器。
 不要把密钥或包含密钥的下载链接提交到仓库。配置后在「威胁情报」点击「立即同步」，以最近成功时间和同步结果验收。
+
+## 可选 Syslog 接入
+
+默认安装不开放 Syslog。需要接入时，在安装目录下载与当前版本一致的
+`docker-compose.syslog.yml`（GitHub Release 附件），然后执行：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.syslog.yml up -d
+```
+
+该配置启用 server 的 `SYSLOG_ADDR=:5514`（容器以非 root 运行，监听不了 1024 以下端口），
+宿主机同时映射 TCP / UDP 514 到容器 5514；宿主机 514 已被本机 rsyslog 等占用时，
+在 `.env` 设置 `SYSLOG_PORT` 改宿主机端口。升级和日常重建时保持两个 `-f` 参数。
+转发设备指向 server 的 514 端口（或你设的 `SYSLOG_PORT`），仅向可信设备放行。
+旧版本默认映射宿主机 1514：升级后要么把转发设备改指 514，要么在 `.env` 写
+`SYSLOG_PORT=1514` 保持原端口，转发配置不用动。控制台「系统集成」可检查
+当前节点监听、收包和入队状态。协议、rsyslog 示例与限制见 [日志接入](deployment.md#日志接入)。

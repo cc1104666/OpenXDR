@@ -222,6 +222,75 @@ func TestAuditP0ManualLiftWaitsForReceipt(t *testing.T) {
 	}
 }
 
+// 初次指令结果未知而停在 pending：可能已生效，允许人工解除；租约到期也下发解除，不永远封着、占着隔离配额
+func TestUnknownInitialCanBeLiftedAndExpires(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		t.Run(map[bool]string{false: "expiry", true: "manual"}[manual], func(t *testing.T) {
+			f := auditP0Setup(t)
+			a := f.host("unknown-endpoint")
+			c := f.start(t, a, "block_network", "192.0.2.45")
+			f.receipt(t, a, *c.CommandID, pb.CommandResult_STATUS_UNSPECIFIED, "结果未知")
+			f.tick(t)
+			c = f.db.Containment.GetX(f.ctx, c.ID)
+			if c.State != entcontainment.StatePending || c.ExpiresAt == nil {
+				t.Fatalf("结果未知应停在 pending 且带租约：%s %v", c.State, c.ExpiresAt)
+			}
+			if Liftable(c, "sent") || !Liftable(c, "unknown") {
+				t.Fatal("只有结果未知的 pending 能解除，在途的不能")
+			}
+			for len(f.inbox[a.ID]) > 0 {
+				<-f.inbox[a.ID]
+			}
+			if manual {
+				if _, err := Lift(f.ctx, f.db, f.hub, c, "operator", "结果未知，撤回"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.now = c.ExpiresAt.Add(time.Minute)
+				f.tick(t)
+			}
+			c = f.db.Containment.GetX(f.ctx, c.ID)
+			if c.LiftCommandID == nil || len(f.inbox[a.ID]) != 1 {
+				t.Fatalf("应下发一次解除：lift=%v 投递 %d", c.LiftCommandID, len(f.inbox[a.ID]))
+			}
+			f.receipt(t, a, *c.LiftCommandID, pb.CommandResult_SUCCEEDED, "解除成功")
+			f.tick(t)
+			c = f.db.Containment.GetX(f.ctx, c.ID)
+			want := entcontainment.StateExpired
+			if manual {
+				want = entcontainment.StateLifted
+			}
+			if c.State != want || c.EndedAt == nil {
+				t.Fatalf("解除成功后应对账为 %s：%s %v", want, c.State, c.EndedAt)
+			}
+		})
+	}
+}
+
+// 结果未知停在 pending 的租约，解除失败后同样退避 5 分钟再重试，不每轮都重发
+func TestUnknownInitialLiftFailureBacksOff(t *testing.T) {
+	f := auditP0Setup(t)
+	a := f.host("unknown-endpoint")
+	c := f.start(t, a, "block_network", "192.0.2.46")
+	f.receipt(t, a, *c.CommandID, pb.CommandResult_STATUS_UNSPECIFIED, "结果未知")
+	f.tick(t)
+	f.now = f.db.Containment.GetX(f.ctx, c.ID).ExpiresAt.Add(time.Minute)
+	f.tick(t)
+	first := *f.db.Containment.GetX(f.ctx, c.ID).LiftCommandID
+	f.receipt(t, a, first, pb.CommandResult_FAILED, "防火墙规则移除失败")
+	for range 2 {
+		f.tick(t)
+		if got := f.db.Containment.GetX(f.ctx, c.ID); got.State != entcontainment.StatePending || got.LiftCommandID != nil {
+			t.Fatalf("退避期内不应重发：%s %v", got.State, got.LiftCommandID)
+		}
+	}
+	f.now = f.now.Add(liftRetry)
+	f.tick(t)
+	if got := f.db.Containment.GetX(f.ctx, c.ID); got.LiftCommandID == nil || *got.LiftCommandID == first {
+		t.Fatalf("退避期满应换新指令重试：%v", got.LiftCommandID)
+	}
+}
+
 func TestAuditP0PendingActionsReserveFuseBudget(t *testing.T) {
 	t.Run("hourly", func(t *testing.T) {
 		f := auditP0Setup(t)
@@ -490,5 +559,39 @@ func TestAuditP0StaleManualLiftCannotReplaceNewAttempt(t *testing.T) {
 	stored := f.db.Containment.GetX(f.ctx, c.ID)
 	if stored.LiftCommandID == nil || *stored.LiftCommandID != newID {
 		t.Fatalf("旧快照覆盖新的解除指令关联: got=%v want=%s", stored.LiftCommandID, newID)
+	}
+}
+
+// 验证到期解除失败后不会陷入 Reconcile 与 expire 之间的 5 分钟永久活锁：
+// 首次失败经 Reconcile 清空失败 LiftCommandID 并退避 5 分钟，5 分钟后 Tick 必须发出新的解除指令并最终转 expired。
+func TestAuditP0ExpiryLiftFailureRetriesAfterBackoff(t *testing.T) {
+	f := auditP0Setup(t)
+	a, c := f.activeLease(t, true)
+	f.tick(t)
+	c = f.db.Containment.GetX(f.ctx, c.ID)
+	if c.LiftCommandID == nil {
+		t.Fatal("首次到期未下发解除指令")
+	}
+	firstID := *c.LiftCommandID
+	f.receipt(t, a, firstID, pb.CommandResult_FAILED, "防火墙规则移除失败")
+	f.tick(t)
+	c = f.db.Containment.GetX(f.ctx, c.ID)
+	if c.State != entcontainment.StateActive || c.LiftCommandID != nil {
+		t.Fatalf("解除失败对账后应保持 active 且清空失败的 LiftCommandID: state=%s lift=%v", c.State, c.LiftCommandID)
+	}
+
+	// 推进 5 分钟退避期满后再次 Tick：必须重发新的解除指令而不是再次推后 ExpiresAt
+	f.now = f.now.Add(liftRetry)
+	f.tick(t)
+	c = f.db.Containment.GetX(f.ctx, c.ID)
+	if c.LiftCommandID == nil || *c.LiftCommandID == firstID {
+		t.Fatalf("退避期满后未下发新解除指令（存在活锁）: lift=%v first=%v", c.LiftCommandID, firstID)
+	}
+	secondID := *c.LiftCommandID
+	f.receipt(t, a, secondID, pb.CommandResult_SUCCEEDED, "解除成功")
+	f.tick(t)
+	c = f.db.Containment.GetX(f.ctx, c.ID)
+	if c.State != entcontainment.StateExpired || c.EndedAt == nil {
+		t.Fatalf("重试解除成功后应推进为 expired: state=%s ended=%v", c.State, c.EndedAt)
 	}
 }

@@ -11,7 +11,7 @@
 //! Event Log API 拉取是唯一正路。只订阅未来事件——存量历史不是事件。
 //! 需要管理员或 Event Log Readers 权限，权限不够只降级警告，不影响其他采集。
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_ITEMS, GetLastError, HANDLE, WAIT_FAILED, WAIT_TIMEOUT,
@@ -57,35 +57,53 @@ const POWERSHELL_QUERY: &str = "*[System[(EventID=4104)]]";
 pub fn spawn(agent_id: String, sink: EventSink) {
     let (sec_id, sec_sink) = (agent_id.clone(), sink.clone());
     std::thread::spawn(move || {
-        if let Err(e) = subscribe(
-            &sec_id,
+        keep_subscribed(
             &sec_sink,
-            "Security",
-            SECURITY_QUERY,
-            "登录/安全日志监控: Security 日志 4624/4625/4648/4719/4720/4726/4732/1102",
-            parse_security_event,
-        ) {
-            sec_sink.capability("auth", "event-log-security", "unavailable");
-            eprintln!("登录/安全日志监控不可用（EvtSubscribe 错误码 {e}），需要管理员权限");
-        }
+            || {
+                subscribe(
+                    &sec_id,
+                    &sec_sink,
+                    "Security",
+                    SECURITY_QUERY,
+                    "登录/安全日志监控: Security 日志 4624/4625/4648/4719/4720/4726/4732/1102",
+                    parse_security_event,
+                )
+            },
+            |e, new| {
+                sec_sink.capability("auth", "event-log-security", "unavailable");
+                if new {
+                    eprintln!(
+                        "登录/安全日志监控不可用（Event Log 错误码 {e}），需要管理员权限，稍后重订"
+                    );
+                }
+            },
+        );
     });
     // 4104 依赖组策略开启 Script Block Logging，默认可能未启用——
     // 订阅失败只打日志，不影响 Security 主路
     std::thread::spawn(move || {
-        if let Err(e) = subscribe(
-            &agent_id,
+        keep_subscribed(
             &sink,
-            POWERSHELL_CHANNEL,
-            POWERSHELL_QUERY,
-            "PowerShell 脚本块监控: 4104 Script Block Logging",
-            parse_script_block,
-        ) {
-            sink.capability("powershell", "event-log-4104", "unavailable");
-            eprintln!(
-                "PowerShell 脚本块监控不可用（EvtSubscribe 错误码 {e}），\
-                 可能未启用 Script Block Logging，不影响登录监控"
-            );
-        }
+            || {
+                subscribe(
+                    &agent_id,
+                    &sink,
+                    POWERSHELL_CHANNEL,
+                    POWERSHELL_QUERY,
+                    "PowerShell 脚本块监控: 4104 Script Block Logging",
+                    parse_script_block,
+                )
+            },
+            |e, new| {
+                sink.capability("powershell", "event-log-4104", "unavailable");
+                if new {
+                    eprintln!(
+                        "PowerShell 脚本块监控不可用（Event Log 错误码 {e}），\
+                         可能未启用 Script Block Logging，不影响登录监控，稍后重订"
+                    );
+                }
+            },
+        );
     });
 }
 
@@ -93,8 +111,51 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 订阅出错后按退避重订，直到上报侧关闭（断线重连、配置切换后旧的一轮采集随之退出）。
+/// EventLog 服务重启会让进行中的订阅失效，不重订这条通道就永久失明。
+/// 退避 5 秒起、翻倍到 60 秒；订阅撑过 60 秒才断的，退避回到起点。
+/// on_error 每次失败都调，第二个参数表示错误码与上次不同（只在变化时打日志，免得刷屏）
+fn keep_subscribed(
+    sink: &EventSink,
+    mut run: impl FnMut() -> Result<(), u32>,
+    mut on_error: impl FnMut(u32, bool),
+) {
+    const MIN_BACKOFF: Duration = Duration::from_secs(5);
+    const MAX_BACKOFF: Duration = Duration::from_secs(60);
+    let mut backoff = MIN_BACKOFF;
+    let mut last = None;
+    loop {
+        let started = Instant::now();
+        let Err(e) = run() else {
+            return; // 上报侧关闭
+        };
+        if sink.is_closed() {
+            return;
+        }
+        if started.elapsed() >= MAX_BACKOFF {
+            backoff = MIN_BACKOFF;
+            last = None;
+        }
+        on_error(e, last != Some(e));
+        last = Some(e);
+        // 分段睡，上报侧关闭时一秒内退出
+        let deadline = Instant::now() + backoff;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            if left.is_zero() || sink.is_closed() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_secs(1)));
+        }
+        if sink.is_closed() {
+            return;
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
 /// 订阅一个通道并循环取事件，每条 XML 交给 parse 归一化后发出。
-/// 仅在订阅建立失败时返回 Err（错误码）；正常情况循环到上报侧关闭为止。
+/// 订阅建立失败或中途取事件出错（如 EventLog 服务重启）时返回 Err（错误码）；
+/// 正常情况循环到上报侧关闭为止。
 fn subscribe(
     agent_id: &str,
     sink: &EventSink,
@@ -258,8 +319,17 @@ struct LoginRecord {
     sub_status: String,
 }
 
-/// 取 <Data Name='X'>value</Data> 的值。wevtapi 渲染用单引号属性。
-fn xml_data<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+/// 取 <Tag>value</Tag> 文本内容并做 XML 实体反转义（用于 Event 1102 等 <UserData> 结构）。
+fn xml_elem<'a>(xml: &'a str, tag: &str) -> Option<std::borrow::Cow<'a, str>> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let rest = &xml[xml.find(&open)? + open.len()..];
+    let raw = &rest[..rest.find(&close)?];
+    Some(unescape_xml(raw))
+}
+
+/// 取 <Data Name='X'>value</Data> 的值并做 XML 实体反转义。wevtapi 渲染用单引号属性。
+fn xml_data<'a>(xml: &'a str, name: &str) -> Option<std::borrow::Cow<'a, str>> {
     let single = format!("Name='{name}'>");
     let double = format!("Name=\"{name}\">");
     let tag = if xml.contains(&single) {
@@ -268,7 +338,50 @@ fn xml_data<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
         double
     };
     let rest = &xml[xml.find(&tag)? + tag.len()..];
-    Some(&rest[..rest.find("</Data>")?])
+    let raw = &rest[..rest.find("</Data>")?];
+    Some(unescape_xml(raw))
+}
+
+/// 单趟反转义 XML 命名实体（&amp; &lt; &gt; &quot; &apos;）与数字字符引用（&#...; / &#x...;），
+/// 避免多次 replace 导致 `&amp;lt;` 被错误二次展开。
+fn unescape_xml(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('&') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 /// 从 System 段提取 EventID（标签可能带 Qualifiers 属性，不能按定长标签切）。
@@ -324,30 +437,30 @@ fn parse_security_xml(xml: &str) -> Option<LoginRecord> {
         _ => return None,
     };
     let user = xml_data(xml, "TargetUserName").unwrap_or_default();
-    if is_machine_or_service(user) {
+    if is_machine_or_service(&user) {
         return None;
     }
     let logon_type = xml_data(xml, "LogonType").unwrap_or_default();
     // Type 0/5 是系统与服务自身的会话，成功了也不是认证行为
-    if !failure && matches!(logon_type, "0" | "5") {
+    if !failure && matches!(logon_type.as_ref(), "0" | "5") {
         return None;
     }
     Some(LoginRecord {
-        user: user.to_string(),
+        user: user.into_owned(),
         sid: xml_data(xml, "TargetUserSid")
             .unwrap_or_default()
-            .to_string(),
+            .into_owned(),
         domain: xml_data(xml, "TargetDomainName")
             .unwrap_or_default()
-            .to_string(),
+            .into_owned(),
         logon_id: xml_data(xml, "TargetLogonId")
             .unwrap_or_default()
-            .to_string(),
-        ip: xml_data(xml, "IpAddress").unwrap_or_default().to_string(),
-        logon_type: logon_type.to_string(),
+            .into_owned(),
+        ip: xml_data(xml, "IpAddress").unwrap_or_default().into_owned(),
+        logon_type: logon_type.into_owned(),
         failure,
-        status: xml_data(xml, "Status").unwrap_or_default().to_string(),
-        sub_status: xml_data(xml, "SubStatus").unwrap_or_default().to_string(),
+        status: xml_data(xml, "Status").unwrap_or_default().into_owned(),
+        sub_status: xml_data(xml, "SubStatus").unwrap_or_default().into_owned(),
     })
 }
 
@@ -412,17 +525,17 @@ fn login_event(agent_id: &str, rec: &LoginRecord) -> AgentEvent {
 /// actor 是操作者，user 是被增删的账号。
 fn account_mgmt_event(xml: &str, agent_id: &str, activity: u32) -> Option<AgentEvent> {
     let target = xml_data(xml, "TargetUserName").unwrap_or_default();
-    if is_machine_or_service(target) {
+    if is_machine_or_service(&target) {
         return None;
     }
     let raw = serde_json::json!({
         "activity_id": activity,
         "status_id": 1,
-        "user": { "name": target },
-        "actor_user": xml_data(xml, "SubjectUserName").unwrap_or_default(),
-        "target_domain": xml_data(xml, "TargetDomainName").unwrap_or_default(),
+        "user": { "name": target.as_ref() },
+        "actor_user": xml_data(xml, "SubjectUserName").unwrap_or_default().as_ref(),
+        "target_domain": xml_data(xml, "TargetDomainName").unwrap_or_default().as_ref(),
     });
-    Some(auth_event(agent_id, target, raw))
+    Some(auth_event(agent_id, &target, raw))
 }
 
 /// 4732（成员加入本地组）：组名进 raw，是否管理员组交给规则判定，
@@ -433,13 +546,17 @@ fn group_add_event(xml: &str, agent_id: &str) -> Option<AgentEvent> {
         return None;
     }
     // MemberName 常是 '-' 或未解析的 SID，留空也不挡事件——组变更本身即信号
-    let member = if member == "-" { "" } else { member };
+    let member = if member.as_ref() == "-" {
+        ""
+    } else {
+        member.as_ref()
+    };
     let raw = serde_json::json!({
         "activity_id": ACTIVITY_GROUP_MEMBER_ADDED,
         "status_id": 1,
         "user": { "name": member },
-        "actor_user": xml_data(xml, "SubjectUserName").unwrap_or_default(),
-        "group_name": xml_data(xml, "TargetUserName").unwrap_or_default(),
+        "actor_user": xml_data(xml, "SubjectUserName").unwrap_or_default().as_ref(),
+        "group_name": xml_data(xml, "TargetUserName").unwrap_or_default().as_ref(),
     });
     Some(auth_event(agent_id, member, raw))
 }
@@ -447,33 +564,36 @@ fn group_add_event(xml: &str, agent_id: &str) -> Option<AgentEvent> {
 /// 1102（Security 日志被清空）：独立 activity 取值 + log_cleared 显式标记，
 /// 这条事件的含义是"有人在擦除审计痕迹"。
 fn log_cleared_event(xml: &str, agent_id: &str) -> AgentEvent {
-    let user = xml_data(xml, "SubjectUserName").unwrap_or_default();
+    // 真实 Windows Event 1102 使用 <UserData><LogFileCleared><SubjectUserName>...</SubjectUserName>
+    let user = xml_elem(xml, "SubjectUserName")
+        .or_else(|| xml_data(xml, "SubjectUserName"))
+        .unwrap_or_default();
     let raw = serde_json::json!({
         "activity_id": ACTIVITY_LOG_CLEARED,
         "status_id": 1,
-        "user": { "name": user },
+        "user": { "name": user.as_ref() },
         "log_cleared": true,
     });
-    auth_event(agent_id, user, raw)
+    auth_event(agent_id, &user, raw)
 }
 
 /// 4648（显式凭据登录）：runas / net use 带口令时使用目标账号的凭据。
 /// 该事件有噪声（计划任务、服务也会触发），级别与研判交给规则侧。
 fn explicit_cred_event(xml: &str, agent_id: &str) -> Option<AgentEvent> {
     let target = xml_data(xml, "TargetUserName").unwrap_or_default();
-    if is_machine_or_service(target) {
+    if is_machine_or_service(&target) {
         return None;
     }
     let raw = serde_json::json!({
         "activity_id": ACTIVITY_EXPLICIT_CREDENTIAL,
         "status_id": 1,
-        "user": { "name": target },
-        "actor_user": xml_data(xml, "SubjectUserName").unwrap_or_default(),
-        "src_endpoint": { "ip": xml_data(xml, "IpAddress").unwrap_or_default() },
-        "target_server": xml_data(xml, "TargetServerName").unwrap_or_default(),
-        "process_name": xml_data(xml, "ProcessName").unwrap_or_default(),
+        "user": { "name": target.as_ref() },
+        "actor_user": xml_data(xml, "SubjectUserName").unwrap_or_default().as_ref(),
+        "src_endpoint": { "ip": xml_data(xml, "IpAddress").unwrap_or_default().as_ref() },
+        "target_server": xml_data(xml, "TargetServerName").unwrap_or_default().as_ref(),
+        "process_name": xml_data(xml, "ProcessName").unwrap_or_default().as_ref(),
     });
-    Some(auth_event(agent_id, target, raw))
+    Some(auth_event(agent_id, &target, raw))
 }
 
 /// 4719（审计策略变更）：关掉审计类别是擦除痕迹的前奏。
@@ -482,17 +602,19 @@ fn audit_policy_event(xml: &str, agent_id: &str) -> AgentEvent {
     let raw = serde_json::json!({
         "activity_id": ACTIVITY_AUDIT_POLICY_CHANGE,
         "status_id": 1,
-        "user": { "name": user },
+        "user": { "name": user.as_ref() },
         // 新旧系统字段名不同（Category / CategoryId），取到哪个用哪个
         "policy_category": xml_data(xml, "Category")
             .or_else(|| xml_data(xml, "CategoryId"))
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .as_ref(),
         "policy_subcategory": xml_data(xml, "Subcategory")
             .or_else(|| xml_data(xml, "SubcategoryId"))
-            .unwrap_or_default(),
-        "policy_changes": xml_data(xml, "AuditPolicyChanges").unwrap_or_default(),
+            .unwrap_or_default()
+            .as_ref(),
+        "policy_changes": xml_data(xml, "AuditPolicyChanges").unwrap_or_default().as_ref(),
     });
-    auth_event(agent_id, user, raw)
+    auth_event(agent_id, &user, raw)
 }
 
 /// 4104（PowerShell 脚本块）：归一化成 1007 进程事件，脚本体放 cmd_line，
@@ -518,7 +640,7 @@ fn parse_script_block(xml: &str, agent_id: &str) -> Option<AgentEvent> {
         "process": {
             "pid": execution_pid(xml).unwrap_or_default(),
             "name": "powershell.exe",
-            "cmd_line": text,
+            "cmd_line": text.as_ref(),
         },
     });
     if total > 1 {
@@ -529,7 +651,7 @@ fn parse_script_block(xml: &str, agent_id: &str) -> Option<AgentEvent> {
     if let Some(path) = xml_data(xml, "Path")
         && !path.is_empty()
     {
-        raw["script_path"] = path.into();
+        raw["script_path"] = path.into_owned().into();
     }
     Some(AgentEvent {
         agent_id: agent_id.to_string(),
@@ -547,17 +669,25 @@ fn parse_script_block(xml: &str, agent_id: &str) -> Option<AgentEvent> {
 /// 新采集能力只读取未来事件，不启用或修改 Sysmon 本身的采集策略。
 pub fn spawn_sysmon(agent_id: String, sink: EventSink) {
     std::thread::spawn(move || {
-        if let Err(error) = subscribe(
-            &agent_id,
+        keep_subscribed(
             &sink,
-            "Microsoft-Windows-Sysmon/Operational",
-            "*[System[(EventID=8) or (EventID=10) or (EventID=25)]]",
-            "Sysmon 8/10/25 事件监控",
-            parse_sysmon,
-        ) {
-            sink.capability("sysmon", "event-log-sysmon-8-10-25", "unavailable");
-            eprintln!("Sysmon 订阅失败（{error}），请检查安装、配置与读取权限");
-        }
+            || {
+                subscribe(
+                    &agent_id,
+                    &sink,
+                    "Microsoft-Windows-Sysmon/Operational",
+                    "*[System[(EventID=8) or (EventID=10) or (EventID=25)]]",
+                    "Sysmon 8/10/25 事件监控",
+                    parse_sysmon,
+                )
+            },
+            |error, new| {
+                sink.capability("sysmon", "event-log-sysmon-8-10-25", "unavailable");
+                if new {
+                    eprintln!("Sysmon 订阅失败（{error}），请检查安装、配置与读取权限，稍后重订");
+                }
+            },
+        );
     });
 }
 fn parse_sysmon(xml: &str, agent_id: &str) -> Option<AgentEvent> {
@@ -782,14 +912,22 @@ mod tests {
 
     #[test]
     fn parses_log_cleared() {
-        let xml = "<Event><System><EventID>1102</EventID></System><EventData>\
-                   <Data Name='SubjectUserName'>attacker</Data>\
-                   </EventData></Event>";
+        let xml = "<Event><System><EventID>1102</EventID></System><UserData>\
+                   <LogFileCleared xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'>\
+                   <SubjectUserName>attacker</SubjectUserName>\
+                   </LogFileCleared></UserData></Event>";
         let ev = parse_security_event(xml, "agent-t").expect("应解析");
         assert_eq!(ev.username, "attacker");
         let v: Value = serde_json::from_str(&ev.raw_json).unwrap();
         assert_eq!(v["activity_id"], ACTIVITY_LOG_CLEARED);
         assert_eq!(v["log_cleared"], true, "日志清空必须有显式标记");
+
+        // 旧式 EventData 渲染仍走回退路径
+        let legacy = "<Event><System><EventID>1102</EventID></System><EventData>\
+                      <Data Name='SubjectUserName'>a&amp;b</Data>\
+                      </EventData></Event>";
+        let ev = parse_security_event(legacy, "agent-t").expect("应解析");
+        assert_eq!(ev.username, "a&b");
     }
 
     #[test]
@@ -891,6 +1029,19 @@ mod tests {
         assert!(
             parse_script_block(other, "agent-t").is_none(),
             "非 4104 应跳过"
+        );
+    }
+
+    #[test]
+    fn unescapes_xml_entities_in_powershell_script_block() {
+        let escaped =
+            "&amp; { $x = &quot;a&lt;b&gt;c&quot;; Write-Host &apos;hi&#39; &#x26; &amp;lt; }";
+        let ev =
+            parse_script_block(&script_block_xml(4212, 1, 1, escaped), "agent-t").expect("应解析");
+        let v: Value = serde_json::from_str(&ev.raw_json).unwrap();
+        assert_eq!(
+            v["process"]["cmd_line"],
+            "& { $x = \"a<b>c\"; Write-Host 'hi' & &lt; }"
         );
     }
 }

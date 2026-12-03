@@ -259,6 +259,23 @@ test('xdr track supports legacy 6-arg call, full optional metadata, and strict n
       evidence_commands: [CMD_UUID_1],
     });
 
+    // 3b. 结案理由：subsided 带代表规则，authorized 不带
+    calls.length = 0;
+    await execXdr([
+      'track', 'pve1', 'dns-noise', 'medium', 'resolved', 'DNS 噪声已消失', '近 3 天零命中',
+      '--evidence', CMD_UUID_1, '--resolution', 'subsided', '--rules', 'rule-a, rule-b',
+    ]);
+    assert.deepEqual(calls[0].args.resolution, 'subsided');
+    assert.deepEqual(calls[0].args.recurrence_rules, ['rule-a', 'rule-b']);
+    calls.length = 0;
+    await execXdr(['track', 'pve1', 'kei-bt', 'medium', 'resolved', '回测工具属平台维护', '已删除', '--evidence', CMD_UUID_1, '--resolution=authorized']);
+    assert.equal(calls[0].args.resolution, 'authorized');
+    assert.equal(calls[0].args.recurrence_rules, undefined);
+    await assert.rejects(
+      () => execXdr(['track', 'pve1', 'x', 'low', 'resolved', 't', 'd', '--resolution', 'fixed']),
+      /resolution 必须是 repaired/,
+    );
+
     // 4. Strict negative validations (must fail before calling socket)
     calls.length = 0;
     await assert.rejects(
@@ -437,4 +454,105 @@ test('xdr CLI over mock /tool socket simulating platform contract: positive reso
     assert.equal(findings.get('service-down').status, 'resolved');
     assert.deepEqual(findings.get('service-down').work.evidence_commands, [roCmdId]);
   });
+});
+
+test('repair capability lookup and conditional follow-up fields preserve exact intent', async () => {
+  await withMockSocket(() => ({ output: '{}' }), async ({ execXdr, calls }) => {
+    await execXdr(['repair-capabilities', CMD_UUID_1.toUpperCase(), 'apt-get clean', '/']);
+    assert.deepEqual(calls[0], { name: 'repair_capabilities', args: { finding_id: CMD_UUID_1, command: 'apt-get clean', mount: '/' } });
+    const at = '2026-12-01T02:00:00Z';
+    await execXdr(['track', 'pve1', 'disk-full', 'high', 'open', 'disk', 'evidence', '--blocker', 'cooldown', '--repair-command', 'apt-get clean', '--repair-mount', '/', '--depends-on', CMD_UUID_1, '--wake-at', at]);
+    assert.equal(calls[1].args.repair_command, 'apt-get clean');
+    assert.equal(calls[1].args.repair_mount, '/');
+    assert.equal(calls[1].args.blocker, 'cooldown');
+    assert.equal(calls[1].args.wake_at, at);
+    assert.deepEqual(calls[1].args.depends_on, [CMD_UUID_1]);
+    await assert.rejects(() => execXdr(['repair-capabilities', 'not-a-uuid']), /finding_id 必须是有效的 UUID/);
+    assert.equal(calls.length, 2);
+  });
+});
+
+test('xdr ask rejects missing option values and forwards optional fields', async () => {
+  await withMockSocket(() => ({ output: '{"id":"q1"}' }), async ({ execXdr, calls }) => {
+    await assert.rejects(() => execXdr(['ask', 'owner', 'asset', 'pve1', '谁负责', '--finding']), /缺少 --finding 参数值/);
+    await assert.rejects(() => execXdr(['ask', 'owner', 'asset', 'pve1', '谁负责', '--incident']), /缺少 --incident 参数值/);
+    await assert.rejects(() => execXdr(['ask', 'owner', 'asset', 'pve1', '谁负责', '--at']), /缺少 --at 参数值/);
+    await assert.rejects(() => execXdr(['ask', 'owner', 'asset', 'pve1', '谁负责', '--change']), /缺少 --change 参数值/);
+    assert.equal(calls.length, 0);
+
+    await execXdr([
+      'ask', 'owner', 'asset', 'pve1', '谁负责',
+      '--finding', CMD_UUID_1.toUpperCase(),
+      '--incident', EVENT_UUID_1.toUpperCase(),
+      '--at', '2026-12-01T00:00:00Z',
+      '--change', 'ssh-config',
+    ]);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], {
+      name: 'ask_controller',
+      args: {
+        type: 'owner',
+        subject: { kind: 'asset', value: HOST_UUID },
+        question: '谁负责',
+        finding_id: CMD_UUID_1,
+        incident_id: EVENT_UUID_1,
+        at: '2026-12-01T00:00:00Z',
+        change_key: 'ssh-config',
+      },
+    });
+  });
+});
+
+test('xdr suppress requires positive integer days (>= 1)', async () => {
+  await withMockSocket(() => ({ output: '{"id":"s1"}' }), async ({ execXdr, calls }) => {
+    await assert.rejects(() => execXdr(['suppress', 'pve1', 'rule-1', '误报', '0', 'process.name=cron']), /天数必须是正整数/);
+    await assert.rejects(() => execXdr(['suppress', 'pve1', 'rule-1', '误报', '00', 'process.name=cron']), /天数必须是正整数/);
+    await assert.rejects(() => execXdr(['suppress', 'pve1', 'rule-1', '误报', '-1', 'process.name=cron']), /天数必须是正整数/);
+    assert.equal(calls.length, 0);
+
+    await execXdr(['suppress', 'pve1', 'rule-1', '误报', '7', 'process.name=cron']);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], {
+      name: 'suppress',
+      args: {
+        host: HOST_UUID,
+        rule_id: 'rule-1',
+        reason: '误报',
+        days: 7,
+        conditions: [{ field: 'process.name', op: 'equals', value: 'cron' }],
+      },
+    });
+  });
+});
+
+test('xdr streams >150 KiB payloads without hitting E2BIG (report file/stdin and track stdin)', async () => {
+  const bigMarkdown = `## 结论\n\n${'A'.repeat(160 * 1024)}\n`;
+  const tmpDir = mkdtempSync(join(tmpdir(), 'xdr-large-report-'));
+  const mdPath = join(tmpDir, 'report.md');
+  writeFileSync(mdPath, bigMarkdown);
+  try {
+    await withMockSocket(call => ({ output: JSON.stringify({ ok: true, name: call.name }) }), async ({ execXdr, calls }) => {
+      await execXdr(['report', '大报告', '一句话结论', mdPath, 'attention']);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].name, 'report');
+      assert.equal(calls[0].args.title, '大报告');
+      assert.equal(calls[0].args.summary, '一句话结论');
+      assert.equal(calls[0].args.level, 'attention');
+      assert.equal(calls[0].args.markdown, bigMarkdown);
+
+      calls.length = 0;
+      await execXdr(['report', '大报告 stdin', '一句话结论', '-'], bigMarkdown);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].name, 'report');
+      assert.equal(calls[0].args.markdown, bigMarkdown);
+
+      calls.length = 0;
+      await execXdr(['track', 'pve1', 'large-detail', 'low', 'open', '长详情', '-'], bigMarkdown);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].name, 'track');
+      assert.equal(calls[0].args.detail, bigMarkdown);
+    });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

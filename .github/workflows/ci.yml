@@ -1,9 +1,13 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 # 同一分支的新推送取消旧运行，别让排队堆积
 concurrency:
@@ -11,9 +15,146 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  server:
-    name: Server (Go)
+  # 按改动路径决定需要跑哪些子系统；改 ci.yml 或手动触发时全量跑
+  changes:
+    name: 改动范围检测
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      deception: ${{ steps.filter.outputs.deception }}
+      pi_runtime: ${{ steps.filter.outputs.pi_runtime }}
+      web: ${{ steps.filter.outputs.web }}
+      pages: ${{ steps.filter.outputs.pages }}
+      agent: ${{ steps.filter.outputs.agent }}
+      sensor: ${{ steps.filter.outputs.sensor }}
+      images_server: ${{ steps.filter.outputs.images_server }}
+      images_web: ${{ steps.filter.outputs.images_web }}
+      crates: ${{ steps.matrix.outputs.crates }}
+      kernel_matrix: ${{ steps.matrix.outputs.kernel_matrix }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            server:
+              - 'server/**'
+              - 'proto/**'
+              - 'rules/**'
+              - 'tasks/**'
+              - 'temporal-rules/**'
+              - 'validation/**'
+              - 'deploy/ha/logs/**'
+              - 'deploy/pi-sandbox/**'
+              - 'deploy/pilot/**'
+              - 'integrations/dygk/**'
+              - '.github/workflows/ci.yml'
+            deception:
+              - 'integrations/dygk/**'
+              - 'server/deception/**'
+              - 'server/internal/decoy/**'
+              - 'server/go.mod'
+              - 'server/go.sum'
+              - 'docker-compose*.yml'
+              - '.github/workflows/ci.yml'
+            pi_runtime:
+              - 'server/pi-runtime/**'
+              - 'deploy/pi-sandbox/**'
+              - '.github/workflows/ci.yml'
+            web:
+              - 'web/**'
+              - '.github/workflows/ci.yml'
+            pages:
+              - 'pages/**'
+              - '.github/workflows/ci.yml'
+            agent:
+              - 'agent/**'
+              - 'proto/**'
+              - '.github/workflows/ci.yml'
+            sensor:
+              - 'sensor/**'
+              - 'proto/**'
+              - '.github/workflows/ci.yml'
+            images_server:
+              - 'server/**'
+              - 'rules/**'
+              - 'tasks/**'
+              - 'temporal-rules/**'
+              - '.dockerignore'
+              - '.github/workflows/ci.yml'
+            images_web:
+              - 'web/**'
+              - '.github/workflows/ci.yml'
+      - name: 生成采集端矩阵
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          AGENT: ${{ steps.filter.outputs.agent }}
+          SENSOR: ${{ steps.filter.outputs.sensor }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          force = os.environ.get("EVENT_NAME") == "workflow_dispatch"
+          agent = force or os.environ.get("AGENT") == "true"
+          sensor = force or os.environ.get("SENSOR") == "true"
+          crates = []
+          kernel = []
+          if agent:
+              crates.append("agent")
+              kernel.append({"crate": "agent", "feature": "ebpf,execblock"})
+          if sensor:
+              crates.append("sensor")
+              kernel.append({"crate": "sensor", "feature": "xdp"})
+          print(f"crates={json.dumps(crates)}")
+          print(f"kernel_matrix={json.dumps(kernel)}")
+          PY
+
+  server:
+    name: Server (Go 单元测试)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache-dependency-path: server/go.sum
+      - name: 格式检查
+        working-directory: server
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: 日志归档回归
+        run: python3 -m unittest discover -s deploy/ha/logs -p 'test_*.py'
+      - name: 处置复核脚本回归
+        run: python3 -m unittest discover -s deploy/pilot -p 'test_*.py'
+      - name: 构建
+        working-directory: server
+        run: go build ./...
+      - name: 静态检查
+        working-directory: server
+        run: go vet ./...
+      - name: 测试
+        working-directory: server
+        run: go test -race ./...
+      - name: 自带规则必须全部可加载
+        working-directory: server
+        run: go run ./cmd/sigmacheck --strict ../rules
+      # 检测能力回归线：规则改动后真实攻击命令还能不能抓住
+      - name: 检测验证对拍
+        working-directory: server
+        run: go run ./cmd/detectcheck --strict
+
+  server-integration:
+    name: Server (Go 集成测试)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16
@@ -33,20 +174,6 @@ jobs:
         with:
           go-version: '1.26'
           cache-dependency-path: server/go.sum
-      - name: 格式检查
-        working-directory: server
-        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-      - name: 日志归档回归
-        run: python3 -m unittest discover -s deploy/ha/logs -p 'test_*.py'
-      - name: 构建
-        working-directory: server
-        run: go build ./...
-      - name: 静态检查
-        working-directory: server
-        run: go vet ./...
-      - name: 测试
-        working-directory: server
-        run: go test ./...
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -58,27 +185,36 @@ jobs:
           DYGK_SOURCE: ${{ vars.DYGK_SOURCE }}
           DYGK_LOCAL_SOURCE: ${{ vars.DYGK_LOCAL_SOURCE }}
           DYGK_UPSTREAM_TOKEN: ${{ secrets.DYGK_UPSTREAM_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
       - name: 构建真实沙箱契约测试镜像
-        run: docker build --build-arg NPM_REGISTRY=https://registry.npmjs.org -t openxdr-pi-sandbox:ci deploy/pi-sandbox
-      # 集成测试共享一个测试库，必须 -p 1 串行
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/pi-sandbox
+          load: true
+          tags: openxdr-pi-sandbox:ci
+          build-args: NPM_REGISTRY=https://registry.npmjs.org
+          cache-from: type=gha,scope=pi-sandbox
+          cache-to: type=gha,mode=max,scope=pi-sandbox
+      # 测试库不需要崩溃安全：关掉落盘保证，并行跑时数据库不再是瓶颈（三项都可在线生效）
+      - name: 测试库关闭落盘保证
+        run: psql "$INTEGRATION_DATABASE_URL" -c "ALTER SYSTEM SET fsync = off" -c "ALTER SYSTEM SET synchronous_commit = off" -c "ALTER SYSTEM SET full_page_writes = off" -c "SELECT pg_reload_conf()"
+        env:
+          INTEGRATION_DATABASE_URL: postgres://openxdr:openxdr@localhost:5432/openxdr_test?sslmode=disable
+      # 每个包用独立测试库并行跑；并行时失败的包串行重跑一次，仍失败才算失败
       - name: 集成测试
         working-directory: server
-        run: go test -tags integration -p 1 ./...
+        run: sh integration-test.sh
         env:
           INTEGRATION_DATABASE_URL: postgres://openxdr:openxdr@localhost:5432/openxdr_test?sslmode=disable
           OPENXDR_SANDBOX_TEST_IMAGE: openxdr-pi-sandbox:ci
           DECEPTION_NODE: ${{ steps.dygk_source.outputs.available == 'true' && 'node' || '' }}
-      - name: 自带规则必须全部可加载
-        working-directory: server
-        run: go run ./cmd/sigmacheck --strict ../rules
-      # 检测能力回归线：规则改动后真实攻击命令还能不能抓住
-      - name: 检测验证对拍
-        working-directory: server
-        run: go run ./cmd/detectcheck --strict
 
   deception-runtime:
     name: 独立欺骗引擎
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.deception == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       DYGK_SOURCE: ${{ vars.DYGK_SOURCE }}
       DYGK_LOCAL_SOURCE: ${{ vars.DYGK_LOCAL_SOURCE }}
@@ -118,7 +254,10 @@ jobs:
 
   pi-runtime:
     name: Pi runtime (Node)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.pi_runtime == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -132,11 +271,14 @@ jobs:
         run: npm test
 
       - name: Sandbox CLI contract
-        run: node --test deploy/pi-sandbox/xdr.test.mjs
+        run: node --test deploy/pi-sandbox/xdr.test.mjs deploy/pi-sandbox/bridge.test.mjs
 
   web:
     name: Web (React)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -151,14 +293,35 @@ jobs:
       - working-directory: web
         run: npm run build
 
+  pages:
+    name: Pages (项目主页)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.pages == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: pages/package-lock.json
+      - working-directory: pages
+        run: npm ci
+      - working-directory: pages
+        run: npm run build
+
   # 默认构建不需要 nightly 和 bpf-linker，这一项守住"开箱即用"
   collectors:
     name: ${{ matrix.crate }} (默认特性)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.agent == 'true' || needs.changes.outputs.sensor == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        crate: [agent, sensor]
+        crate: ${{ fromJSON(needs.changes.outputs.crates) }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -183,11 +346,14 @@ jobs:
   # 发版有 arm64 安装包：原生 arm runner 上编译与跑测试，守住 arm64 不回归（c_char 符号、结构体布局等）
   collectors-arm64:
     name: ${{ matrix.crate }} (arm64)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.agent == 'true' || needs.changes.outputs.sensor == 'true'
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        crate: [agent, sensor]
+        crate: ${{ fromJSON(needs.changes.outputs.crates) }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -209,15 +375,14 @@ jobs:
   # 内核采集是可选特性，单独一项：它需要 nightly 工具链和 bpf-linker
   kernel-collectors:
     name: ${{ matrix.crate }} (${{ matrix.feature }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.agent == 'true' || needs.changes.outputs.sensor == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - crate: agent
-            feature: ebpf
-          - crate: sensor
-            feature: xdp
+        include: ${{ fromJSON(needs.changes.outputs.kernel_matrix) }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -227,18 +392,35 @@ jobs:
         with:
           workspaces: ${{ matrix.crate }}
           key: ${{ matrix.feature }}
+      - name: 安装 BPF Clang
+        if: matrix.crate == 'agent'
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: 缓存 bpf-linker
+        id: cache-bpf-linker
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/bpf-linker
+          key: bpf-linker-0.10.4-${{ runner.os }}-${{ runner.arch }}
       - name: 安装 bpf-linker
+        if: steps.cache-bpf-linker.outputs.cache-hit != 'true'
         # pin 版本：0.10.4 默认用 nightly 自带 LLVM（rust-llvm-22），不依赖 runner 预装 LLVM。
         # 0.11 起默认改为 llvm-23，cargo install 不 pin 会被悄悄拉新打断构建。
         run: cargo install bpf-linker --version 0.10.4 --locked
       - name: 构建
         working-directory: ${{ matrix.crate }}
         run: cargo build --features ${{ matrix.feature }}
+      - name: 执行拦截状态测试
+        if: matrix.crate == 'agent'
+        working-directory: agent
+        run: cargo test --locked --features execblock execblock_linux
 
-  # 采集端要能交叉编译到 Windows：ETW 代码平时在 Linux CI 上编不到
+  # 采集端要能交叉编译到 Windows：ETW 与 Packet Monitor 代码平时在 Linux CI 上编不到
   windows-target:
-    name: Agent (Windows 目标)
+    name: Collectors (Windows 目标)
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.agent == 'true' || needs.changes.outputs.sensor == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       # ring 的构建脚本要 mingw 交叉编译器
@@ -250,17 +432,43 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: agent
+          workspaces: |
+            agent
+            sensor
           key: windows
-      - working-directory: agent
-        run: cargo clippy --target x86_64-pc-windows-gnu -- -D warnings
+      - if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.agent == 'true'
+        working-directory: agent
+        run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      # Windows 版 sensor（Packet Monitor 后端）
+      - if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.sensor == 'true'
+        working-directory: sensor
+        run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
   images:
     name: 容器镜像
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.images_server == 'true' || needs.changes.outputs.images_web == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
       - name: 构建 server 镜像
-        run: docker build -f server/Dockerfile -t openxdr-server:ci .
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.images_server == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          push: false
+          tags: openxdr-server:ci
+          cache-from: type=gha,scope=ci-server
+          cache-to: type=gha,mode=max,scope=ci-server
       - name: 构建 web 镜像
-        run: docker build -t openxdr-web:ci ./web
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.images_web == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: web
+          push: false
+          tags: openxdr-web:ci
+          cache-from: type=gha,scope=ci-web
+          cache-to: type=gha,mode=max,scope=ci-web

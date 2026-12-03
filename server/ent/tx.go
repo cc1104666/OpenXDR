@@ -30,12 +30,22 @@ type Tx struct {
 	AuditLog *AuditLogClient
 	// BeaconBaseline is the client for interacting with the BeaconBaseline builders.
 	BeaconBaseline *BeaconBaselineClient
+	// ChangeRecord is the client for interacting with the ChangeRecord builders.
+	ChangeRecord *ChangeRecordClient
+	// ChangeRecordAsset is the client for interacting with the ChangeRecordAsset builders.
+	ChangeRecordAsset *ChangeRecordAssetClient
+	// ChangeSource is the client for interacting with the ChangeSource builders.
+	ChangeSource *ChangeSourceClient
 	// Command is the client for interacting with the Command builders.
 	Command *CommandClient
 	// CommandPolicy is the client for interacting with the CommandPolicy builders.
 	CommandPolicy *CommandPolicyClient
+	// Contact is the client for interacting with the Contact builders.
+	Contact *ContactClient
 	// Containment is the client for interacting with the Containment builders.
 	Containment *ContainmentClient
+	// CustomRule is the client for interacting with the CustomRule builders.
+	CustomRule *CustomRuleClient
 	// DecoyDeployment is the client for interacting with the DecoyDeployment builders.
 	DecoyDeployment *DecoyDeploymentClient
 	// DecoyEngineRelease is the client for interacting with the DecoyEngineRelease builders.
@@ -50,6 +60,8 @@ type Tx struct {
 	Event *EventClient
 	// ExternalTicket is the client for interacting with the ExternalTicket builders.
 	ExternalTicket *ExternalTicketClient
+	// Fact is the client for interacting with the Fact builders.
+	Fact *FactClient
 	// Finding is the client for interacting with the Finding builders.
 	Finding *FindingClient
 	// Group is the client for interacting with the Group builders.
@@ -80,14 +92,22 @@ type Tx struct {
 	IntegrationToken *IntegrationTokenClient
 	// Intel is the client for interacting with the Intel builders.
 	Intel *IntelClient
+	// Intent is the client for interacting with the Intent builders.
+	Intent *IntentClient
 	// Memory is the client for interacting with the Memory builders.
 	Memory *MemoryClient
 	// ProcessBaseline is the client for interacting with the ProcessBaseline builders.
 	ProcessBaseline *ProcessBaselineClient
+	// Question is the client for interacting with the Question builders.
+	Question *QuestionClient
 	// Report is the client for interacting with the Report builders.
 	Report *ReportClient
 	// ReportRead is the client for interacting with the ReportRead builders.
 	ReportRead *ReportReadClient
+	// SSHKeyBaseline is the client for interacting with the SSHKeyBaseline builders.
+	SSHKeyBaseline *SSHKeyBaselineClient
+	// SSHKeyObservation is the client for interacting with the SSHKeyObservation builders.
+	SSHKeyObservation *SSHKeyObservationClient
 	// SSHLogin is the client for interacting with the SSHLogin builders.
 	SSHLogin *SSHLoginClient
 	// Session is the client for interacting with the Session builders.
@@ -96,6 +116,10 @@ type Tx struct {
 	SessionMessage *SessionMessageClient
 	// Setting is the client for interacting with the Setting builders.
 	Setting *SettingClient
+	// StandingRule is the client for interacting with the StandingRule builders.
+	StandingRule *StandingRuleClient
+	// StandingRuleRun is the client for interacting with the StandingRuleRun builders.
+	StandingRuleRun *StandingRuleRunClient
 	// Suppression is the client for interacting with the Suppression builders.
 	Suppression *SuppressionClient
 	// Task is the client for interacting with the Task builders.
@@ -252,9 +276,14 @@ func (tx *Tx) init() {
 	tx.AssetLink = NewAssetLinkClient(tx.config)
 	tx.AuditLog = NewAuditLogClient(tx.config)
 	tx.BeaconBaseline = NewBeaconBaselineClient(tx.config)
+	tx.ChangeRecord = NewChangeRecordClient(tx.config)
+	tx.ChangeRecordAsset = NewChangeRecordAssetClient(tx.config)
+	tx.ChangeSource = NewChangeSourceClient(tx.config)
 	tx.Command = NewCommandClient(tx.config)
 	tx.CommandPolicy = NewCommandPolicyClient(tx.config)
+	tx.Contact = NewContactClient(tx.config)
 	tx.Containment = NewContainmentClient(tx.config)
+	tx.CustomRule = NewCustomRuleClient(tx.config)
 	tx.DecoyDeployment = NewDecoyDeploymentClient(tx.config)
 	tx.DecoyEngineRelease = NewDecoyEngineReleaseClient(tx.config)
 	tx.DecoyObservation = NewDecoyObservationClient(tx.config)
@@ -262,6 +291,7 @@ func (tx *Tx) init() {
 	tx.EnrollToken = NewEnrollTokenClient(tx.config)
 	tx.Event = NewEventClient(tx.config)
 	tx.ExternalTicket = NewExternalTicketClient(tx.config)
+	tx.Fact = NewFactClient(tx.config)
 	tx.Finding = NewFindingClient(tx.config)
 	tx.Group = NewGroupClient(tx.config)
 	tx.GroupMember = NewGroupMemberClient(tx.config)
@@ -277,14 +307,20 @@ func (tx *Tx) init() {
 	tx.IntegrationSubscription = NewIntegrationSubscriptionClient(tx.config)
 	tx.IntegrationToken = NewIntegrationTokenClient(tx.config)
 	tx.Intel = NewIntelClient(tx.config)
+	tx.Intent = NewIntentClient(tx.config)
 	tx.Memory = NewMemoryClient(tx.config)
 	tx.ProcessBaseline = NewProcessBaselineClient(tx.config)
+	tx.Question = NewQuestionClient(tx.config)
 	tx.Report = NewReportClient(tx.config)
 	tx.ReportRead = NewReportReadClient(tx.config)
+	tx.SSHKeyBaseline = NewSSHKeyBaselineClient(tx.config)
+	tx.SSHKeyObservation = NewSSHKeyObservationClient(tx.config)
 	tx.SSHLogin = NewSSHLoginClient(tx.config)
 	tx.Session = NewSessionClient(tx.config)
 	tx.SessionMessage = NewSessionMessageClient(tx.config)
 	tx.Setting = NewSettingClient(tx.config)
+	tx.StandingRule = NewStandingRuleClient(tx.config)
+	tx.StandingRuleRun = NewStandingRuleRunClient(tx.config)
 	tx.Suppression = NewSuppressionClient(tx.config)
 	tx.Task = NewTaskClient(tx.config)
 	tx.TaskRun = NewTaskRunClient(tx.config)

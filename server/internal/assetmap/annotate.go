@@ -196,9 +196,18 @@ func FactsOf(ctx context.Context, db *ent.Client, w *World, a *ent.Asset) (Facts
 		f.UnknownServices = append(f.UnknownServices, strings.TrimSpace(key+" "+l.Process+" "+l.Path))
 	}
 
+	sameGroup := func(peer *ent.Asset) bool {
+		if peer == nil {
+			return false
+		}
+		if a.GroupID == nil || peer.GroupID == nil {
+			return a.GroupID == nil && peer.GroupID == nil
+		}
+		return *a.GroupID == *peer.GroupID
+	}
 	label := func(ip string) string {
 		if addr, err := netip.ParseAddr(ip); err == nil {
-			if peer := w.ByIP[addr]; peer != nil {
+			if peer := w.ByIP[addr]; sameGroup(peer) {
 				return peer.Hostname
 			}
 		}
@@ -245,7 +254,7 @@ func FactsOf(ctx context.Context, db *ent.Client, w *World, a *ent.Asset) (Facts
 	}
 	for _, l := range in {
 		peer := label(l.SrcIP)
-		if p := w.ByID[ptr(l.SrcAssetID)]; p != nil {
+		if p := w.ByID[ptr(l.SrcAssetID)]; sameGroup(p) {
 			peer = p.Hostname
 		}
 		f.Inbound = append(f.Inbound, fmt.Sprintf("%s → %d", peer, l.DstPort))
@@ -324,6 +333,9 @@ func (e *Engine) annotate(ctx context.Context, w *World, a *ent.Asset) error {
 		{Role: "user", Content: string(facts)},
 	}, nil)
 	if err != nil {
+		return err
+	}
+	if err := reply.Truncated(); err != nil {
 		return err
 	}
 	ips := make([]string, len(f.Public))
@@ -439,7 +451,16 @@ type World struct {
 
 // LoadWorld 登记的 IP 与云上公网 IP 都算资产地址
 func LoadWorld(ctx context.Context, db *ent.Client) (*World, error) {
-	assets, err := db.Asset.Query().Order(ent.Asc(asset.FieldHostname)).All(ctx)
+	return LoadWorldScoped(ctx, db, nil)
+}
+
+// LoadWorldScoped 按给定资产 ID 范围加载世界索引；ids 为 nil 时加载全部资产。
+func LoadWorldScoped(ctx context.Context, db *ent.Client, ids []uuid.UUID) (*World, error) {
+	q := db.Asset.Query()
+	if ids != nil {
+		q = q.Where(asset.IDIn(ids...))
+	}
+	assets, err := q.Order(ent.Asc(asset.FieldHostname)).All(ctx)
 	if err != nil {
 		return nil, err
 	}

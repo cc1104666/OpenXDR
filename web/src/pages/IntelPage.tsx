@@ -1,13 +1,14 @@
+import { ThreatBookLookup } from '../components/ThreatBookLookup'
 import { ImportOutlined, SyncOutlined } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Button, Card, Empty, Flex, Form, Input, InputNumber, List, Modal, Popconfirm, Select, Space, Spin, Switch, Table, Tag, Typography } from 'antd'
+import { App, Button, Card, Checkbox, Empty, Flex, Form, Input, InputNumber, List, Modal, Popconfirm, Select, Space, Spin, Switch, Table, Tag, Typography } from 'antd'
 import { useMemo, useRef, useState } from 'react'
-import { deleteIntel, fetchIntel, fetchIntelFeeds, importIntel, saveIntelFeeds, syncIntelFeeds, type IntelRow } from '../api'
+import { deleteIntel, fetchIntel, fetchIntelFeeds, fetchIntelSources, importIntel, revokeIntelSource, saveIntelFeeds, syncIntelFeeds, type IntelRow } from '../api'
 import { useSession } from '../app/session'
 import { LoadError } from '../components/LoadError'
 import { Page, STICKY_HEADER, TableCard } from '../components/Page'
 import { SeverityTag, fmtTime, errText } from '../components/format'
-import { useI18n } from '../i18n'
+import { useI18n, type MsgKey } from '../i18n'
 
 // 情报订阅：开关即时生效（开的马上拉、关的马上清），命中过的订阅情报直接列出来
 function FeedsCard() {
@@ -56,12 +57,16 @@ function FeedsCard() {
         dataSource={data?.feeds ?? []}
         renderItem={f => (
           <List.Item
-            actions={[<Switch key="on" checked={f.enabled} aria-label={f.name} disabled={!isAdmin || !!busy} loading={busy === f.id}
+            actions={[<Switch key="on" checked={f.enabled} aria-label={feedName(f, t)} disabled={!isAdmin || !!busy} loading={busy === f.id}
               onChange={on => update(f.id, on)} />]}
           >
             <List.Item.Meta
-              title={<Space wrap><span>{f.name}</span><SeverityTag value={f.severity} /></Space>}
-              description={
+              title={<Space wrap><span>{feedName(f, t)}</span><SeverityTag value={f.severity} />
+                {f.optional && <Tag>{t('intelFeedOptional')}</Tag>}
+                {f.attribution && <Typography.Link href={f.attribution} target="_blank" rel="noopener noreferrer">{t('intelFeedAttribution')}</Typography.Link>}
+              </Space>}
+              description={<>
+                {FEED_HINT[f.id] && <div style={{ marginBottom: 4 }}>{t(FEED_HINT[f.id])}</div>}
                 <Space wrap size={12}>
                   <span>{t('intelFeedCount', { n: f.count })}</span>
                   <span>{t('intelFeedHits', { n: f.hits })}</span>
@@ -69,7 +74,7 @@ function FeedsCard() {
                   {f.error && f.attemptedAt && <span>{t('intelFeedAttempted', { time: fmtTime(f.attemptedAt) })}</span>}
                   {f.error && <Typography.Text type="danger">{t('intelFeedError', { err: f.error })}</Typography.Text>}
                 </Space>
-              }
+              </>}
             />
           </List.Item>
         )}
@@ -83,7 +88,7 @@ function FeedsCard() {
         pagination={{ pageSize: 10, hideOnSinglePage: true }}
         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('intelFeedNoHits')} /> }}
         columns={[
-          { title: t('thKind'), dataIndex: 'kind', width: 95, sorter: (a, b) => a.kind.localeCompare(b.kind), render: v => <Tag>{v}</Tag> },
+          { title: t('thKind'), dataIndex: 'kind', width: 95, sorter: (a, b) => a.kind.localeCompare(b.kind), render: v => <Tag>{kindLabel(v, t)}</Tag> },
           { title: t('thValue'), dataIndex: 'value', sorter: (a, b) => a.value.localeCompare(b.value), render: (v, r) => <Typography.Text className="mono" copyable title={r.note ?? ''}>{v}</Typography.Text> },
           { title: t('thSource'), dataIndex: 'source', width: 160, sorter: (a, b) => (a.source ?? '').localeCompare(b.source ?? '') },
           { title: t('thHits'), dataIndex: 'matchedCount', width: 95, align: 'right', sorter: (a, b) => a.matchedCount - b.matchedCount },
@@ -96,6 +101,16 @@ function FeedsCard() {
 }
 
 // 威胁情报：命中数让每条 IOC 的价值可见，长期零命中的陈年情报该清理
+// 内置订阅源名称按 ID 走前端翻译，服务端名称只作未知源的兜底
+const FEED_KEY: Record<string, MsgKey> = { feodo: 'feedFeodo', threatfox: 'feedThreatFox', urlhaus: 'feedURLhaus', 'et-compromised': 'feedETCompromised', netapi: 'feedNetAPI' }
+// 需要说明适用场景的源
+const FEED_HINT: Record<string, MsgKey> = { netapi: 'feedNetAPIHint' }
+const feedName = (f: { id: string; name: string }, t: (key: MsgKey) => string) => (FEED_KEY[f.id] ? t(FEED_KEY[f.id]) : f.name)
+
+// 情报类型：ip / domain / hash 是存储值，界面上显示成可读名称
+const KIND_KEY: Record<string, MsgKey> = { ip: 'intelKindIP', domain: 'intelKindDomain', hash: 'intelKindHash' }
+const kindLabel = (k: string, t: (key: MsgKey) => string) => (KIND_KEY[k] ? t(KIND_KEY[k]) : k)
+
 export function IntelPage() {
   const { t } = useI18n()
   const { message } = App.useApp()
@@ -106,9 +121,13 @@ export function IntelPage() {
   const [q, setQ] = useState('')
   const [kindFilter, setKindFilter] = useState('')
   const [sevFilter, setSevFilter] = useState(0)
+  const [sourceFilter, setSourceFilter] = useState('')
   const submitting = useRef(false)
   const [form] = Form.useForm()
   const { data, isPending, isError, error, refetch } = useQuery({ queryKey: ['intel'], queryFn: fetchIntel })
+  // 列表只回最近 500 条，来源条数以库为准，批量撤销确认用它
+  const { data: sources } = useQuery({ queryKey: ['intel', 'sources'], queryFn: fetchIntelSources })
+  const sourceCount = sources?.find(s => s.source === sourceFilter)?.count ?? 0
 
   const kinds = useMemo(() => {
     const set = new Set<string>()
@@ -117,21 +136,22 @@ export function IntelPage() {
   }, [data])
 
   const activeQ = q.trim().toLowerCase()
-  const hasFilters = Boolean(activeQ || kindFilter || sevFilter)
+  const hasFilters = Boolean(activeQ || kindFilter || sevFilter || sourceFilter)
   const rows = useMemo(() => (data ?? []).filter(r =>
+    (!sourceFilter || r.source === sourceFilter) &&
     (!kindFilter || r.kind === kindFilter) &&
     (!sevFilter || r.severity === sevFilter) &&
     (!activeQ || r.value.toLowerCase().includes(activeQ) || (r.source ?? '').toLowerCase().includes(activeQ) || (r.note ?? '').toLowerCase().includes(activeQ))
-  ), [data, kindFilter, sevFilter, activeQ])
+  ), [data, sourceFilter, kindFilter, sevFilter, activeQ])
 
   const refresh = () => client.invalidateQueries({ queryKey: ['intel'] })
-  const doImport = async (v: { text: string; source?: string; expiresInDays?: number }) => {
+  const doImport = async (v: { text: string; source?: string; expiresInDays?: number; replace?: boolean }) => {
     if (submitting.current) return
     submitting.current = true
     setBusy(true)
     try {
-      const r = await importIntel({ text: v.text, source: v.source || undefined, expiresInDays: v.expiresInDays ?? 0 })
-      message.success(t('intelImported', { n: r.imported, skipped: r.skipped }))
+      const r = await importIntel({ text: v.text, source: v.source || undefined, expiresInDays: v.expiresInDays ?? 0, replace: v.replace })
+      message.success(t('intelImported', { n: r.imported, updated: r.updated, skipped: r.skipped, revoked: r.revoked }))
       setImporting(false)
       form.resetFields()
       refresh()
@@ -143,6 +163,9 @@ export function IntelPage() {
     }
   }
   const revoke = (id: string) => deleteIntel(id).then(refresh).catch(e => message.error(errText(e, t)))
+  const revokeSource = (source: string) => revokeIntelSource(source)
+    .then(r => { message.success(t('intelSourceRevoked', { n: r.revoked })); setSourceFilter(''); refresh() })
+    .catch(e => message.error(errText(e, t)))
 
   return (
     <Page
@@ -151,6 +174,7 @@ export function IntelPage() {
       extra={canWrite && <Button type="primary" icon={<ImportOutlined />} onClick={() => setImporting(true)}>{t('intelImport')}</Button>}
     >
       <Flex vertical gap={20}>
+      <ThreatBookLookup />
       <FeedsCard />
       <TableCard
         title={t('intelManual')}
@@ -158,11 +182,18 @@ export function IntelPage() {
           <Space wrap>
             {hasFilters && data && <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>{t('filteredCount', { n: rows.length, total: data.length })}</Typography.Text>}
             <Input.Search allowClear style={{ width: 240 }} placeholder={t('searchIntel')} value={q} onChange={e => setQ(e.target.value)} />
+            <Select aria-label={t('thSource')} style={{ width: 170 }} value={sourceFilter} onChange={setSourceFilter}
+              options={[{ value: '', label: t('allSources') }, ...(sources ?? []).map(s => ({ value: s.source, label: `${s.source} (${s.count})` }))]} />
             <Select aria-label={t('thKind')} style={{ width: 130 }} value={kindFilter} onChange={setKindFilter}
-              options={[{ value: '', label: t('allKinds') }, ...kinds.map(k => ({ value: k, label: k }))]} />
+              options={[{ value: '', label: t('allKinds') }, ...kinds.map(k => ({ value: k, label: kindLabel(k, t) }))]} />
             <Select aria-label={t('thSeverity')} style={{ width: 130 }} value={sevFilter} onChange={setSevFilter}
               options={[{ value: 0, label: t('allSeverities') }, ...[5, 4, 3, 2, 1].map(n => ({ value: n, label: t(`sev${n}` as 'sev1') }))]} />
-            {hasFilters && <Button type="link" onClick={() => { setQ(''); setKindFilter(''); setSevFilter(0) }}>{t('resetFilters')}</Button>}
+            {hasFilters && <Button type="link" onClick={() => { setQ(''); setKindFilter(''); setSevFilter(0); setSourceFilter('') }}>{t('resetFilters')}</Button>}
+            {canWrite && sourceFilter && sourceCount > 0 && (
+              <Popconfirm title={t('intelRevokeSourceConfirm', { source: sourceFilter, n: sourceCount })} okButtonProps={{ danger: true }} onConfirm={() => revokeSource(sourceFilter)}>
+                <Button danger>{t('intelRevokeSource', { n: sourceCount })}</Button>
+              </Popconfirm>
+            )}
           </Space>
         }
       >
@@ -175,7 +206,7 @@ export function IntelPage() {
           pagination={{ defaultPageSize: 20, showSizeChanger: true, hideOnSinglePage: true }}
           locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t(hasFilters ? 'noMatch' : 'noIntel')} /> }}
           columns={[
-            { title: t('thKind'), dataIndex: 'kind', width: 95, sorter: (a, b) => a.kind.localeCompare(b.kind), render: v => <Tag>{v}</Tag> },
+            { title: t('thKind'), dataIndex: 'kind', width: 95, sorter: (a, b) => a.kind.localeCompare(b.kind), render: v => <Tag>{kindLabel(v, t)}</Tag> },
             { title: t('thValue'), dataIndex: 'value', sorter: (a, b) => a.value.localeCompare(b.value), render: (v, r) => <Typography.Text className="mono" copyable title={r.note ?? ''}>{v}</Typography.Text> },
             { title: t('thSource'), dataIndex: 'source', width: 140, sorter: (a, b) => (a.source ?? '').localeCompare(b.source ?? '') },
             { title: t('thSeverity'), dataIndex: 'severity', width: 95, sorter: (a, b) => a.severity - b.severity, render: v => <SeverityTag value={v} /> },
@@ -201,11 +232,14 @@ export function IntelPage() {
           <Form.Item name="text" label={t('intelIocs')} extra={t('intelImportHint')} rules={[{ required: true, whitespace: true }]}>
             <Input.TextArea rows={8} className="mono" />
           </Form.Item>
-          <Form.Item name="source" label={t('intelSource')}>
+          <Form.Item name="source" label={t('intelSource')} extra={t('intelSourceHint')}>
             <Input />
           </Form.Item>
           <Form.Item name="expiresInDays" label={t('validityDays')} extra={t('validityZero')}>
             <InputNumber min={0} precision={0} style={{ width: 160 }} />
+          </Form.Item>
+          <Form.Item name="replace" valuePropName="checked" extra={t('intelReplaceHint')}>
+            <Checkbox>{t('intelReplace')}</Checkbox>
           </Form.Item>
         </Form>
       </Modal>

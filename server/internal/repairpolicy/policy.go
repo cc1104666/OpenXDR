@@ -20,7 +20,6 @@ import (
 	"github.com/google/uuid"
 	"openxdr/server/ent"
 	"openxdr/server/ent/asset"
-	"openxdr/server/ent/command"
 	"openxdr/server/ent/finding"
 	"openxdr/server/ent/predicate"
 	"openxdr/server/ent/setting"
@@ -28,6 +27,7 @@ import (
 	"openxdr/server/ent/user"
 	"openxdr/server/internal/audit"
 	"openxdr/server/internal/auth"
+	"openxdr/server/internal/clockskew"
 	"openxdr/server/internal/commandgate"
 	"openxdr/server/internal/findings"
 	"openxdr/server/internal/repaircmd"
@@ -38,6 +38,7 @@ const RestartFailedService = "restart_failed_service"
 const ReclaimDisk = "reclaim_disk"
 
 type Grant struct {
+	NotBefore       *time.Time  `json:"not_before,omitempty"`
 	ID              uuid.UUID   `json:"id"`
 	Action          string      `json:"action"`
 	GroupID         uuid.UUID   `json:"group_id"`
@@ -123,6 +124,9 @@ func (s *Store) validate(ctx context.Context, p Policy, now time.Time) error {
 	}
 	seen := map[uuid.UUID]bool{}
 	for _, g := range p.Grants {
+		if g.NotBefore != nil && !g.NotBefore.Before(g.ExpiresAt) {
+			return errors.New("维护窗口开始时间必须早于授权到期时间")
+		}
 		if g.ID == uuid.Nil || seen[g.ID] || (g.Action != RestartFailedService && g.Action != ReclaimDisk) || g.GroupID == uuid.Nil || len(g.AssetIDs) == 0 || len(g.AssetIDs) > 50 || (g.Action == RestartFailedService && len(g.Units) == 0) || len(g.Units) > 20 || len(g.Paths) > 20 || g.CooldownMinutes < 60 || g.CooldownMinutes > 10080 || !g.ExpiresAt.After(now) || g.ExpiresAt.After(now.Add(30*24*time.Hour)) {
 			return errors.New("授权须有唯一ID、明确组/资产/动作、60至10080分钟冷却及30天内有效期")
 		}
@@ -349,7 +353,7 @@ func (s *Store) RecordProbe(ctx context.Context, session *ent.AgentSession, c *e
 	if err != nil {
 		return err
 	}
-	if actual.Kind != "exec" || actual.AssetID != c.AssetID || actual.Cmd == nil || *actual.Cmd != ProbeCommand(unit) || actual.CreatedAt.Before(current.CreatedAt) {
+	if actual.Kind != "exec" || actual.AssetID != c.AssetID || actual.Cmd == nil || *actual.Cmd != ProbeCommand(unit) || actual.CreatedAt.Before(current.CreatedAt.Add(-clockskew.Max)) {
 		return errors.New("实际诊断指令与会话范围不一致")
 	}
 	raw, _ := json.Marshal(probeRef{current.ID, c.ID, c.AssetID, unit})
@@ -416,7 +420,15 @@ func (s *Store) authorize(ctx context.Context, session *ent.AgentSession, f *ent
 	if actual.AssetID != f.AssetID {
 		return errors.New("资产范围变化")
 	}
-	now := time.Now()
+	if !finalize {
+		state, err := s.Capabilities(ctx, current.GroupID, current.ID, actual, cmd, "")
+		if err != nil {
+			return err
+		}
+		if state.Status != "ready" {
+			return &findings.RepairError{State: state}
+		}
+	}
 	tx, err := s.DB.Tx(ctx)
 	if err != nil {
 		return err
@@ -429,23 +441,39 @@ func (s *Store) authorize(ctx context.Context, session *ent.AgentSession, f *ent
 	if _, err := tx.Finding.Query().Where(finding.IDEQ(f.ID)).Where(func(q *sql.Selector) { q.ForUpdate() }).Only(ctx); err != nil {
 		return err
 	}
-	// 行锁可能等待；锁定后重取租约、归组与时间，不能使用等待前的旧授权快照。
+	// 行锁可能等待；锁定后重取租约、归组与统一数据库时间，不能使用等待前的旧授权快照或跨节点各自时钟。
 	current, actual, err = claimedWithClient(ctx, tx.Client(), session, f.ID)
 	if err != nil {
 		return err
 	}
-	now = time.Now()
+	now, err := clockskew.DBNow(ctx, tx.Client())
+	if err != nil {
+		return err
+	}
 	if action == ReclaimDisk && !diskFinding(actual) {
 		return errors.New("待办已不属于磁盘容量问题")
+	}
+	if actual.WorkOwner != "ai" {
+		return errors.New("人工持有的待办仅允许只读跟进，拒绝自动修复")
 	}
 	work, err := repairWork(actual, finalize)
 	if err != nil {
 		return err
 	}
+	if len(work.DependsOn) > 0 {
+		_, all, err := findings.DependencyState(ctx, tx.Client(), current.GroupID, actual.ID, work.DependsOn)
+		if err != nil {
+			return err
+		}
+		if !all {
+			return errors.New("上游依赖尚未确认恢复或已重新打开，拒绝修复并保留原预留")
+		}
+	}
 	problem := problemHash(actual, work)
+	key := useKey(actual.AssetID, unit)
 	var prior use
 	if finalize {
-		used, err := tx.Setting.Get(ctx, useKey(actual.AssetID, unit))
+		used, err := tx.Setting.Query().Where(setting.IDEQ(key)).Where(func(q *sql.Selector) { q.ForUpdate() }).Only(ctx)
 		if err != nil {
 			return errors.New("没有可复核的原维护预留")
 		}
@@ -476,22 +504,42 @@ func (s *Store) authorize(ctx context.Context, session *ent.AgentSession, f *ent
 		return errors.New("原问题或维护授权版本已变化，原预留不再适用")
 	}
 
+	var old *ent.Setting
+	if !finalize {
+		old, err = tx.Setting.Query().Where(setting.IDEQ(key)).Where(func(q *sql.Selector) { q.ForUpdate() }).Only(ctx)
+		if err != nil && !ent.IsNotFound(err) {
+			return err
+		}
+		if old != nil {
+			var prior use
+			if err := strict(old.Value, &prior); err != nil {
+				return err
+			}
+			if prior.SessionID == current.ID {
+				return errors.New("相同会话已预留动作，禁止再次预留；先查询原指令回执并只读验证效果")
+			}
+			if prior.NextAllowedAt.After(now) {
+				return fmt.Errorf("资产动作仍处于冷却期，最早 %s 后重新评估；期间仅只读观察，不重放指令", prior.NextAllowedAt.UTC().Format(time.RFC3339))
+			}
+		}
+	}
+
 	proofRow, err := tx.Setting.Get(ctx, probeKey(actual.AssetID, unit))
 	if err != nil {
-		return errors.New("缺少本会话实际下发的固定只读诊断")
+		return errors.New("缺少固定诊断：请在本会话单独执行 systemctl show --property=Id,ActiveState,UnitFileState -- <服务> 或磁盘 df -P <挂载点>，不要拼接其它命令")
 	}
 	var ref probeRef
 	if err := strict(proofRow.Value, &ref); err != nil {
 		return err
 	}
 	if ref.SessionID != current.ID || ref.AssetID != actual.AssetID || (action == RestartFailedService && ref.Unit != unit) {
-		return errors.New("诊断关联不匹配")
+		return errors.New("诊断属于其它会话、资产或服务：请在当前会话对目标单独执行固定只读探针，不得复用旧回执")
 	}
 	probe, err := tx.Command.Get(ctx, ref.CommandID)
 	if err != nil {
 		return err
 	}
-	if probe.AssetID != actual.AssetID || probe.Kind != "exec" || probe.Cmd == nil || *probe.Cmd != expectedProbe(action, unit, ref.Unit) || probe.Status != "succeeded" || probe.ExitCode == nil || *probe.ExitCode != 0 || probe.Truncated || probe.CompletedAt == nil || probe.CompletedAt.Before(now.Add(-10*time.Minute)) || probe.CompletedAt.After(now) || probe.CreatedAt.Before(current.CreatedAt) || probe.Stdout == nil {
+	if probe.AssetID != actual.AssetID || probe.Kind != "exec" || probe.Cmd == nil || *probe.Cmd != expectedProbe(action, unit, ref.Unit) || probe.Status != "succeeded" || probe.ExitCode == nil || *probe.ExitCode != 0 || probe.Truncated || probe.CompletedAt == nil || probe.CompletedAt.Before(now.Add(-10*time.Minute)) || probe.CompletedAt.After(now.Add(clockskew.Max)) || probe.CreatedAt.Before(current.CreatedAt.Add(-clockskew.Max)) || probe.Stdout == nil {
 		return errors.New("诊断未完整成功或已过期")
 	}
 	if action == ReclaimDisk {
@@ -514,22 +562,20 @@ func (s *Store) authorize(ctx context.Context, session *ent.AgentSession, f *ent
 			return errors.New("诊断未证明精确目标服务为 failed 且 enabled，禁止猜测或别名绕过")
 		}
 	}
-	pending, err := tx.Command.Query().Where(command.AssetIDEQ(actual.AssetID), command.StatusIn("pending", "sent", "unknown")).All(ctx)
-	if err != nil {
+	if unsettled, err := commandgate.UnsettledWrite(ctx, tx.Command, actual.AssetID, time.Now()); err != nil {
 		return err
+	} else if unsettled != nil {
+		return errors.New("存在未知写动作，禁止自动重放或新增修复")
 	}
-	for _, c := range pending {
-		if c.Kind != "exec" || c.Cmd == nil || !commandgate.ReadOnly(*c.Cmd) {
-			return errors.New("存在未知写动作，禁止自动重放或新增修复")
-		}
-	}
-	key := useKey(actual.AssetID, unit)
 	if finalize {
 		reservation := reservationID(*grant, current.ID, actual, unit, problem, version)
 		if prior.ProbeID != probe.ID || prior.ReservationID != reservation || prior.ReservedAt.Before(*probe.CompletedAt) {
 			return errors.New("原维护预留的诊断或动作身份不匹配")
 		}
-		finalNow := time.Now()
+		finalNow, err := clockskew.DBNow(ctx, tx.Client())
+		if err != nil {
+			return err
+		}
 		if !grant.ExpiresAt.After(finalNow) || probe.CompletedAt.Before(finalNow.Add(-10*time.Minute)) || !current.RunExpiresAt.After(finalNow) || !current.RunDeadlineAt.After(finalNow) || actual.WorkLeaseUntil == nil || !actual.WorkLeaseUntil.After(finalNow) {
 			return errors.New("维护范围、诊断或执行租约已过期")
 		}
@@ -542,19 +588,6 @@ func (s *Store) authorize(ctx context.Context, session *ent.AgentSession, f *ent
 			return err
 		}
 		return tx.Commit()
-	}
-	old, err := tx.Setting.Get(ctx, key)
-	if err != nil && !ent.IsNotFound(err) {
-		return err
-	}
-	if old != nil {
-		var prior use
-		if err := strict(old.Value, &prior); err != nil {
-			return err
-		}
-		if prior.SessionID == current.ID || prior.NextAllowedAt.After(now) {
-			return errors.New("相同会话已预留动作或仍处于资产动作冷却期")
-		}
 	}
 	reserved := use{Command: cmd, ProblemHash: problem, GrantVersion: version, FindingID: actual.ID, SessionID: current.ID, GrantID: grant.ID, ReservationID: reservationID(*grant, current.ID, actual, unit, problem, version), ReservedAt: now, NextAllowedAt: now.Add(time.Duration(grant.CooldownMinutes) * time.Minute), ProbeID: probe.ID}
 	raw, _ := json.Marshal(reserved)
@@ -575,8 +608,9 @@ func (s *Store) authorize(ctx context.Context, session *ent.AgentSession, f *ent
 	if rawWork == nil {
 		rawWork = make(map[string]json.RawMessage)
 	}
-	count, _ := json.Marshal(work.RepairAttempts + 1)
+	count, _ := json.Marshal(work.RepairSpent(now) + 1)
 	rawWork["repair_attempts"] = count
+	rawWork["repair_at"], _ = json.Marshal(now)
 	if work.Version < 2 {
 		rawWork["version"] = json.RawMessage(`2`)
 	}
@@ -593,28 +627,6 @@ func (s *Store) authorize(ctx context.Context, session *ent.AgentSession, f *ent
 	return tx.Commit()
 }
 
-// HasGrant 仅查询服务端实际保存的精确授权，不把模型声明或相似服务名视为委托。
-func (s *Store) HasGrant(ctx context.Context, groupID, assetID uuid.UUID, action, unit string) (bool, error) {
-	if groupID == uuid.Nil || assetID == uuid.Nil || (action != RestartFailedService && action != ReclaimDisk) || (action == RestartFailedService && !validUnit(unit)) {
-		return false, errors.New("维护范围查询必须指定真实组、资产、精确动作及服务或回收命令")
-	}
-	owned, err := s.DB.Asset.Query().Where(asset.IDEQ(assetID), asset.GroupIDEQ(groupID), asset.OsEQ("linux")).Exist(ctx)
-	if err != nil || !owned {
-		return false, err
-	}
-	policy, err := s.Load(ctx)
-	if err != nil {
-		return false, err
-	}
-	now := time.Now()
-	for _, grant := range policy.Grants {
-		if grantApplies(grant, groupID, assetID, now) && actionScope(grant, action, unit, unit) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func repairWork(f *ent.Finding, finalize bool) (findings.Work, error) {
 	var work findings.Work
 	if len(f.Work) != 0 {
@@ -622,7 +634,8 @@ func repairWork(f *ent.Finding, finalize bool) (findings.Work, error) {
 			return work, errors.New("维护预算状态损坏，禁止修复")
 		}
 	}
-	if work.RepairAttempts < 0 || work.RepairAttempts > findings.RepairBudget || (!finalize && work.RepairAttempts == findings.RepairBudget) {
+	spent := work.RepairSpent(time.Now())
+	if work.RepairAttempts < 0 || work.RepairAttempts > findings.RepairBudget || (!finalize && spent == findings.RepairBudget) {
 		return work, errors.New("实际修复预算已耗尽或状态无效")
 	}
 	switch work.Blocker {
@@ -655,6 +668,10 @@ func grantVersion(grant Grant) string {
 	grant.Units = slices.Clone(grant.Units)
 	slices.Sort(grant.Units)
 	grant.ExpiresAt = grant.ExpiresAt.UTC()
+	if grant.NotBefore != nil {
+		at := grant.NotBefore.UTC()
+		grant.NotBefore = &at
+	}
 	return digest(grant)
 }
 func reservationID(grant Grant, session uuid.UUID, f *ent.Finding, unit, problem, version string) uuid.UUID {
@@ -692,5 +709,9 @@ func (s *Store) HasAssetGrant(ctx context.Context, groupID, assetID uuid.UUID) (
 }
 
 func grantApplies(g Grant, groupID, assetID uuid.UUID, now time.Time) bool {
-	return g.ID != uuid.Nil && (g.Action == RestartFailedService || g.Action == ReclaimDisk) && g.GroupID == groupID && g.ExpiresAt.After(now) && !g.ExpiresAt.After(now.Add(30*24*time.Hour)) && g.CooldownMinutes >= 60 && g.CooldownMinutes <= 10080 && slices.Contains(g.AssetIDs, assetID)
+	return (g.NotBefore == nil || !g.NotBefore.After(now)) && grantScopeValid(g, groupID, assetID, now)
+}
+
+func grantScopeValid(g Grant, groupID, assetID uuid.UUID, now time.Time) bool {
+	return g.ID != uuid.Nil && (g.Action == RestartFailedService || g.Action == ReclaimDisk) && g.GroupID == groupID && g.ExpiresAt.After(now) && (g.NotBefore == nil || g.NotBefore.Before(g.ExpiresAt)) && !g.ExpiresAt.After(now.Add(30*24*time.Hour)) && g.CooldownMinutes >= 60 && g.CooldownMinutes <= 10080 && slices.Contains(g.AssetIDs, assetID)
 }

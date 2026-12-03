@@ -1,5 +1,8 @@
+import { Clamp } from '../components/Clamp'
 import { ArrowLeftOutlined, LayoutOutlined, RobotOutlined, SearchOutlined } from '@ant-design/icons'
 import { AssetVulns } from '../components/AssetVulns'
+import { AssetChangeRecords } from '../components/AssetChangeRecords'
+import { AssetControlCard } from '../components/AssetControlCard'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Alert, App, Badge, Button, Card, Col, Descriptions, Empty, Form, Input, Result, Row, Segmented, Select, Skeleton, Space, Switch, Table, Tabs, Tag, Tooltip, Typography,
@@ -8,7 +11,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import {
-  createAgentSession, fetchAgentConfig, fetchAssets, fetchCommandsPage, fetchFindingsPage, fetchIncidents, saveAgentConfig, searchEvents,
+  createAgentSession, fetchAgentConfig, fetchAssets, fetchCommandsPage, fetchFindingsPage, fetchIncidents, parkAsset, restoreAsset, retireAsset, saveAgentConfig, searchEvents, unparkAsset,
   type AgentConfig, type CommandRow, type EventRow, type FindingRow, type IncidentSummary,
 } from '../api'
 import { useRemember } from '../app/recent'
@@ -119,7 +122,7 @@ export function AssetDetailPage() {
   return <AssetDetail key={id} />
 }
 
-const VALID_TABS = ['incidents', 'findings', 'events', 'commands', 'vulns', 'localAccounts', 'identity', 'detectionGaps', 'config', 'profile']
+const VALID_TABS = ['incidents', 'findings', 'events', 'commands', 'vulns', 'changes', 'localAccounts', 'identity', 'detectionGaps', 'config', 'profile']
 
 function AssetDetail() {
   const { t } = useI18n()
@@ -127,7 +130,7 @@ function AssetDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
   const client = useQueryClient()
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const { groups, isAdmin } = useSession()
   const [starting, setStarting] = useState(false)
   const [showSideProfile, setShowSideProfile] = useState(true)
@@ -161,7 +164,8 @@ function AssetDetail() {
   const [eventQ, setEventQ] = useState('')
 
   useEffect(() => { setCommandPage(1); setCommandDetail(null) }, [id])
-  const assets = useQuery({ queryKey: ['assets'], queryFn: fetchAssets, refetchInterval: 15000 })
+  // 从历史事件点进来的可能是已下线的主机，连同它们一起取
+  const assets = useQuery({ queryKey: ['assets', 'retired'], queryFn: () => fetchAssets(true), refetchInterval: 15000 })
   const asset = assets.data?.find(a => a.id === id)
   const canAct = useCanActIn(asset?.groupId)
   const incidents = useQuery({
@@ -242,6 +246,92 @@ function AssetDetail() {
     asset.sensorHealth?.capabilities?.capture?.state === 'unavailable'
   )
 
+  const groupAdmin = isAdmin || group?.role === 'admin'
+  const refreshAssets = () => client.invalidateQueries({ queryKey: ['assets'] })
+  // 下线：原因必填，放在确认框里填
+  const retire = () => {
+    let reason = ''
+    modal.confirm({
+      title: t('retireHostConfirm', { host: asset.hostname }),
+      content: <Space direction="vertical" style={{ width: '100%' }}>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12.5, marginBottom: 0 }}>{t('retireHostHint')}</Typography.Paragraph>
+        <Input.TextArea autoSize={{ minRows: 2 }} maxLength={500} placeholder={t('retireReason')} onChange={e => { reason = e.target.value }} />
+      </Space>,
+      okButtonProps: { danger: true },
+      okText: t('retireHost'),
+      onOk: async () => {
+        if (!reason.trim()) {
+          message.error(t('retireReason'))
+          throw new Error('reason required')
+        }
+        try {
+          await retireAsset(asset.id, reason.trim())
+          await refreshAssets()
+          message.success(t('retireDone'))
+        } catch (e) {
+          message.error(errText(e, t))
+          throw e
+        }
+      },
+    })
+  }
+  const restore = () => modal.confirm({
+    title: t('restoreHostConfirm', { host: asset.hostname }),
+    onOk: async () => {
+      try {
+        await restoreAsset(asset.id)
+        await refreshAssets()
+        message.success(t('restoreDone'))
+      } catch (e) {
+        message.error(errText(e, t))
+      }
+    },
+  })
+  const park = () => {
+    let reason = ''
+    modal.confirm({
+      title: t('parkHostConfirm', { host: asset.hostname }),
+      content: <Space direction="vertical" style={{ width: '100%' }}>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12.5, marginBottom: 0 }}>{t('parkHostHint')}</Typography.Paragraph>
+        <Input.TextArea autoSize={{ minRows: 2 }} maxLength={500} placeholder={t('parkReason')} onChange={e => { reason = e.target.value }} />
+      </Space>,
+      okText: t('parkHost'),
+      onOk: async () => {
+        if (!reason.trim()) {
+          message.error(t('parkReason'))
+          throw new Error('reason required')
+        }
+        try {
+          await parkAsset(asset.id, reason.trim())
+          await Promise.all([
+            refreshAssets(),
+            client.invalidateQueries({ queryKey: ['findings'] }),
+            client.invalidateQueries({ queryKey: ['questions'] }),
+          ])
+          message.success(t('parkDone'))
+        } catch (e) {
+          message.error(errText(e, t))
+          throw e
+        }
+      },
+    })
+  }
+  const unpark = () => modal.confirm({
+    title: t('unparkHostConfirm', { host: asset.hostname }),
+    onOk: async () => {
+      try {
+        await unparkAsset(asset.id)
+        await Promise.all([
+          refreshAssets(),
+          client.invalidateQueries({ queryKey: ['findings'] }),
+        ])
+        message.success(t('unparkDone'))
+      } catch (e) {
+        message.error(errText(e, t))
+      }
+    },
+  })
+
   // 一键排查：在主机所在组新建对话，把主机名预填进提问
   const investigate = async () => {
     if (!asset.groupId) return
@@ -265,10 +355,20 @@ function AssetDetail() {
       extra={
         <Space wrap>
           <Button icon={<SearchOutlined />} onClick={() => navigate(`/events?assetId=${asset.id}`)}>{t('openInEvents')}</Button>
-          {canChat && asset.groupId && <Button type="primary" icon={<RobotOutlined />} loading={starting} onClick={investigate}>{t('investigateHost')}</Button>}
+          {canChat && asset.groupId && !asset.retiredAt && <Button type="primary" icon={<RobotOutlined />} loading={starting} onClick={investigate}>{t('investigateHost')}</Button>}
+          {groupAdmin && !asset.retiredAt && (asset.parkedAt
+            ? <Button onClick={unpark}>{t('unparkHost')}</Button>
+            : <Button onClick={park}>{t('parkHost')}</Button>)}
+          {groupAdmin && (asset.retiredAt
+            ? <Button onClick={restore}>{t('restoreHost')}</Button>
+            : <Button danger onClick={retire}>{t('retireHost')}</Button>)}
         </Space>
       }
     >
+      {asset.retiredAt && <Alert type="info" showIcon style={{ marginBottom: 16 }}
+        message={t('hostRetiredBanner', { time: fmtTime(asset.retiredAt), who: asset.retiredBy ?? '-', reason: asset.retiredReason ?? '' })} />}
+      {!asset.retiredAt && asset.parkedAt && <Alert type="info" showIcon style={{ marginBottom: 16 }}
+        message={t('hostParkedBanner', { time: fmtTime(asset.parkedAt), who: asset.parkedBy ?? '-', reason: asset.parkedReason ?? '' })} />}
       {commandDetail && <CommandDetailDrawer id={commandDetail} onClose={() => setCommandDetail(null)} />}
       {verifying?.assetId === asset.id && <CommandVerificationDrawer key={`${verifying.id}:${asset.groupId}`} command={verifying} canEdit={canAct} onClose={() => setVerifying(null)} />}
       <Row gutter={[20, 20]}>
@@ -288,7 +388,7 @@ function AssetDetail() {
                     : <Tag style={{ margin: 0 }}>{t('sourceLog')}</Tag>}
                 </Space>
               </Descriptions.Item>
-              <Descriptions.Item label={t('thIP')} span={2}>
+              <Descriptions.Item label={t('thIP')} span={3}>
                 {asset.ipAddrs?.length ? (
                   <Space size={[6, 4]} wrap>
                     {asset.ipAddrs.map(ip => (
@@ -299,12 +399,12 @@ function AssetDetail() {
                   </Space>
                 ) : '-'}
               </Descriptions.Item>
-              <Descriptions.Item label={t('firstSeen')}>{fmtTime(asset.firstSeen)}</Descriptions.Item>
+              <Descriptions.Item label={t('firstSeen')}><span style={{ whiteSpace: 'nowrap' }}>{fmtTime(asset.firstSeen)}</span></Descriptions.Item>
               <Descriptions.Item label="ID">
                 <Typography.Text className="mono" copyable ellipsis style={{ maxWidth: 160, fontSize: 12 }}>{asset.id}</Typography.Text>
               </Descriptions.Item>
-              <Descriptions.Item label="Agent ID" span={2}>
-                {asset.agentId ? <Typography.Text className="mono" copyable ellipsis style={{ maxWidth: 220, fontSize: 12 }}>{asset.agentId}</Typography.Text> : '-'}
+              <Descriptions.Item label="Agent ID">
+                {asset.agentId ? <Typography.Text className="mono" copyable ellipsis style={{ maxWidth: 160, fontSize: 12 }}>{asset.agentId}</Typography.Text> : '-'}
               </Descriptions.Item>
             </Descriptions>
           </Card>
@@ -336,6 +436,7 @@ function AssetDetail() {
         {/* 仅当采集或探针处于降级/异常时在顶层显著提示；常规健康状态收敛在「采集与配置」标签页中 */}
         {collectorDegraded && (asset.agentId || !asset.sensorSeen) && <Col span={24}><CollectorHealth asset={asset} /></Col>}
         {collectorDegraded && asset.sensorSeen && <Col span={24}><SensorHealth asset={asset} /></Col>}
+        <AssetControlCard assetId={asset.id} />
 
         {/* 主工作区：支持切换右侧画像边栏或全宽表格模式 */}
         <Col xs={24} xl={showSideProfile && tab !== 'profile' ? 16 : 24}>
@@ -378,7 +479,7 @@ function AssetDetail() {
                         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('noIncidents')} /> }}
                         columns={[
                           { title: t('thSeverity'), dataIndex: 'severity', width: 95, sorter: (a, b) => a.severity - b.severity, render: v => <SeverityTag value={v} /> },
-                          { title: t('thTitle'), dataIndex: 'title', ellipsis: wideTable, render: (v, r) => <Link to={`/incidents/${r.id}`} style={{ overflowWrap: 'anywhere' }}>{v ?? r.id}</Link> },
+                          { title: t('thTitle'), dataIndex: 'title', render: (v, r) => <Link to={`/incidents/${r.id}`} style={{ overflowWrap: 'anywhere' }}>{v ?? r.id}</Link> },
                           { title: t('thStatus'), dataIndex: 'status', width: 110, sorter: (a, b) => a.status.localeCompare(b.status), render: (v, r) => <Space size={4} wrap><IncidentStatusTag value={v} retriage={r.retriage} triageStartedAt={r.triageStartedAt} /></Space> },
                           { responsive: WIDE_ONLY, title: t('thCreatedAt'), dataIndex: 'createdAt', width: 170, sorter: (a, b) => a.createdAt.localeCompare(b.createdAt), render: fmtTime },
                         ]} />
@@ -411,7 +512,7 @@ function AssetDetail() {
                         expandable={{ expandedRowRender: f => <div className="ev-expand"><pre className="json-block" style={{ whiteSpace: 'pre-wrap' }}>{f.detail || '-'}</pre></div> }}
                         columns={[
                           { title: t('thSeverity'), dataIndex: 'severity', width: 95, sorter: (a, b) => FINDING_SEVERITY[a.severity] - FINDING_SEVERITY[b.severity], render: v => <SeverityTag value={FINDING_SEVERITY[v as FindingRow['severity']]} /> },
-                          { title: t('thTitle'), dataIndex: 'title', ellipsis: wideTable, render: v => <span style={{ overflowWrap: 'anywhere' }}>{v}</span> },
+                          { title: t('thTitle'), dataIndex: 'title', render: v => <span style={{ overflowWrap: 'anywhere' }}>{v}</span> },
                           { title: t('thStatus'), dataIndex: 'status', width: 100, sorter: (a, b) => a.status.localeCompare(b.status), render: v => <Tag>{t(FINDING_STATUS_KEY[v as FindingRow['status']])}</Tag> },
                           { title: t('thLastConfirmed'), dataIndex: 'lastSeen', width: 170, sorter: (a, b) => a.lastSeen.localeCompare(b.lastSeen), render: fmtTime },
                         ]} />
@@ -447,7 +548,7 @@ function AssetDetail() {
                         columns={[
                           { title: t('thTime'), dataIndex: 'ts', sorter: (a, b) => a.ts.localeCompare(b.ts), render: fmtTime, width: 170 },
                           { title: t('thClass'), dataIndex: 'classUid', width: 100, sorter: (a, b) => a.classUid - b.classUid, render: v => (CLASS_KEY[v] ? t(CLASS_KEY[v]) : v) },
-                          { title: t('thDetail'), ellipsis: true, render: (_, r) => <span className="mono">{eventSummary(r.classUid, r.raw, t) || r.connTuple || '-'}</span> },
+                          { title: t('thDetail'), render: (_, r) => <Clamp mono text={eventSummary(r.classUid, r.raw, t) || r.connTuple} /> },
                           { title: t('thUser'), dataIndex: 'username', width: 120, sorter: (a, b) => (a.username ?? '').localeCompare(b.username ?? ''), render: v => v ?? '-' },
                         ]} />
                     </>
@@ -476,6 +577,7 @@ function AssetDetail() {
                   ),
                 },
                 { key: 'vulns', label: t('tabVulns'), children: tab === 'vulns' ? <AssetVulns key={asset.id} assetId={asset.id} /> : null },
+                { key: 'changes', label: t('tabChangeRecords'), children: tab === 'changes' ? <AssetChangeRecords key={asset.id} assetId={asset.id} /> : null },
                 { key: 'localAccounts', label: t('collectorLocalAccounts'), children: tab === 'localAccounts' ? <LocalAccounts key={asset.id} asset={asset} /> : null },
                 { key: 'identity', label: t('identityTitle'), children: tab === 'identity' ? <IdentityObservations key={asset.id} asset={asset} /> : null },
                 { key: 'detectionGaps', label: t('temporalGapsTitle'), children: tab === 'detectionGaps' ? <TemporalGaps key={asset.id} asset={asset} /> : null },

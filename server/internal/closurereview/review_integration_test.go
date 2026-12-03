@@ -72,7 +72,7 @@ func approved(id uuid.UUID) Decision {
 }
 func TestCloseWithProvenanceAndIdempotence(t *testing.T) {
 	f := setup(t)
-	if _, err := load(f.ctx, f.db, f.inc.ID); err != nil {
+	if _, err := loadWithRules(f.ctx, f.db, nil, nil, f.inc.ID); err != nil {
 		t.Fatalf("load: %v eligible=%v inc=%+v proposal=%+v", err, eligible(f.inc), f.inc, f.inc.ClosureProposal)
 	}
 	ok, err := f.r.Review(f.ctx, f.inc.ID)
@@ -173,14 +173,15 @@ func TestInFlightChangesNeverOverwrite(t *testing.T) {
 func TestRejectDedupAndBadCitation(t *testing.T) {
 	f := setup(t)
 	f.r.Judge = func(context.Context, string, string) (Decision, error) { f.calls++; return approved(uuid.New()), nil }
-	for range 2 {
+	// 服务端驳回批准后，同一快照带着驳回原因再审一次；第二次仍被驳回就不再审
+	for range 3 {
 		ok, err := f.r.Review(f.ctx, f.inc.ID)
 		if ok || err != nil {
 			t.Fatal(ok, err)
 		}
 	}
-	if f.calls != 1 {
-		t.Fatal("同快照重复审查", f.calls)
+	if f.calls != 2 {
+		t.Fatal("同快照只许纠正重审一次", f.calls)
 	}
 	if f.db.Incident.GetX(f.ctx, f.inc.ID).Status != "triaged" {
 		t.Fatal("伪造引用结案")
@@ -298,14 +299,14 @@ func TestMalformedJudgeDecisionRecordsDenialOnce(t *testing.T) {
 		f.calls++
 		return Decision{Approve: true}, nil
 	}
-	for range 2 {
+	for range 3 {
 		ok, err := f.r.Review(f.ctx, f.inc.ID)
 		if ok || err != nil {
 			t.Fatal(ok, err)
 		}
 	}
-	if f.calls != 1 {
-		t.Fatal("坏回复不应无限重审", f.calls)
+	if f.calls != 2 {
+		t.Fatal("坏回复只许重审一次，不应无限重审", f.calls)
 	}
 }
 
@@ -429,5 +430,71 @@ func TestPlatformBasisMustMatchEveryIdentityAndWindow(t *testing.T) {
 				t.Fatal("来源链不完整不调用审计模型", ok, err, f.calls)
 			}
 		})
+	}
+}
+
+// 单个事件推理出错不让整轮退出：游标照常推进，该事件退避期内不再调模型
+func TestSweepBacksOffFailedIncident(t *testing.T) {
+	f := setup(t)
+	f.r.Judge = func(context.Context, string, string) (Decision, error) {
+		f.calls++
+		return Decision{}, context.DeadlineExceeded
+	}
+	if err := f.r.Sweep(f.ctx); err != nil {
+		t.Fatalf("单个事件出错不应整轮失败: %v", err)
+	}
+	if f.calls != 1 || f.r.cursor != f.inc.ID {
+		t.Fatalf("calls=%d cursor=%s，游标要推过出错的事件", f.calls, f.r.cursor)
+	}
+	b, ok := f.r.backoff[f.inc.ID]
+	if !ok || b.failures != 1 || time.Until(b.until) < 10*time.Minute {
+		t.Fatalf("出错事件要退避: %+v", b)
+	}
+	for range 2 {
+		if err := f.r.Sweep(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.calls != 1 {
+		t.Fatalf("退避期内不应再调模型, calls=%d", f.calls)
+	}
+	f.r.backoff[f.inc.ID] = sweepBackoff{until: time.Now().Add(-time.Second), failures: 1}
+	f.r.cursor = uuid.Nil
+	f.r.Judge = func(context.Context, string, string) (Decision, error) { f.calls++; return approved(f.ev.ID), nil }
+	if err := f.r.Sweep(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.r.backoff[f.inc.ID]; ok || f.calls != 2 {
+		t.Fatalf("退避到期后重审成功要清掉退避, calls=%d", f.calls)
+	}
+}
+
+// 模型服务整体不可用：结束本轮、不累加退避，游标照走；调用成功一次就恢复正常
+func TestSweepStopsRoundWhenModelDown(t *testing.T) {
+	f := setup(t)
+	later := f.db.Incident.Create().SetGraph(json.RawMessage(`{}`)).SetStatus("triaged").SaveX(f.ctx)
+	f.r.Judge = func(context.Context, string, string) (Decision, error) {
+		f.calls++
+		return Decision{}, context.DeadlineExceeded
+	}
+	// 之前别的事件已连续失败到差一次
+	f.r.modelFailures = modelDownAfter - 1
+	f.r.backoff = map[uuid.UUID]sweepBackoff{f.inc.ID: {failures: 1}}
+	if err := f.r.Sweep(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f.calls != 1 || f.r.cursor != f.inc.ID {
+		t.Fatalf("应在这个事件后结束本轮，不再往后审：calls=%d cursor=%s later=%s", f.calls, f.r.cursor, later.ID)
+	}
+	if b := f.r.backoff[f.inc.ID]; b.failures != 1 || time.Until(b.until) > 16*time.Minute {
+		t.Fatalf("服务故障不应加长退避：%+v", b)
+	}
+	if err := f.r.Sweep(f.ctx); err != nil || f.r.cursor != later.ID {
+		t.Fatalf("下一轮应接着往后：%v cursor=%s", err, f.r.cursor)
+	}
+	f.r.backoff, f.r.cursor = nil, uuid.Nil
+	f.r.Judge = func(context.Context, string, string) (Decision, error) { f.calls++; return approved(f.ev.ID), nil }
+	if err := f.r.Sweep(f.ctx); err != nil || f.calls != 2 || f.r.modelFailures != 0 || f.r.cursor != later.ID {
+		t.Fatalf("成功后应清零并审完整轮：%v calls=%d failures=%d", err, f.calls, f.r.modelFailures)
 	}
 }

@@ -1,4 +1,14 @@
 import { randomUUID } from 'node:crypto';
+
+// 关闭思考的请求参数，与 server/internal/triage/llm.go 同一口径：认得出的模型用各自的参数，
+// 认不出的（如自部署 vLLM 的 /model）只有开了 AI_TEMPLATE_NO_THINKING 才同时发两家的模板参数
+export function noThinking(model) {
+  if (/(^|\/)glm[-_.]/i.test(model)) return { chat_template_kwargs: { enable_thinking: false } };
+  if (/(^|\/)deepseek-(v4-)?(flash|pro)$/i.test(model)) return { thinking: { type: 'disabled' } };
+  return process.env.AI_TEMPLATE_NO_THINKING === 'true'
+    ? { chat_template_kwargs: { thinking: false, enable_thinking: false } } : {};
+}
+
 // 只在成功 HTTP 响应建立前切换，地址、密钥与模型始终整组绑定。
 export function modelFallback(request, upstream = globalThis.fetch) {
   const completionURL = base => {
@@ -27,7 +37,10 @@ export function modelFallback(request, upstream = globalThis.fetch) {
     get model() { return actual; },
     async fetch(input, init) {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      if (url !== endpoint || !init?.body || candidates.length === 1) return upstream(input, { ...init, redirect: 'error' });
+      if (url !== endpoint || !init?.body) return upstream(input, { ...init, redirect: 'error' });
+      if (candidates.length === 1 && new URL(candidates[0].url).hostname.toLowerCase() !== 'opencode.ai') {
+        return upstream(input, { ...init, redirect: 'error' });
+      }
       const original = JSON.parse(init.body);
       if (original.messages?.some(m => Array.isArray(m.content) && m.content.some(p => p.type !== 'text'))) {
         actual = original.model;
@@ -41,8 +54,7 @@ export function modelFallback(request, upstream = globalThis.fetch) {
         const body = { ...original, model };
         if (model !== original.model || candidate.group !== candidates[0].group) {
           delete body.chat_template_kwargs; delete body.thinking; delete body.reasoning_effort;
-          if (/(^|\/)glm[-_.]/i.test(model)) body.chat_template_kwargs = { enable_thinking: false };
-          if (/(^|\/)deepseek-(v4-)?(flash|pro)$/i.test(model)) body.thinking = { type: 'disabled' };
+          Object.assign(body, noThinking(model));
         }
         const headers = new Headers(init.headers);
         for (const name of ['authorization', 'api-key', 'x-api-key', 'cookie', 'proxy-authorization', 'openai-organization', 'openai-project', 'content-length']) headers.delete(name);
@@ -56,9 +68,9 @@ export function modelFallback(request, upstream = globalThis.fetch) {
         let response;
         try {
           response = await upstream(candidate.url, { ...init, headers, body: JSON.stringify(body), redirect: 'error' });
-        } catch {
+        } catch (err) {
           init.signal?.throwIfAborted();
-          if (!crossService) throw new Error('连接推理服务失败');
+          if (!crossService) throw new Error('连接推理服务失败', { cause: err });
           cooldown.set(candidate.group, Date.now() + 60000); last = '连接失败'; continue;
         }
         actual = model;

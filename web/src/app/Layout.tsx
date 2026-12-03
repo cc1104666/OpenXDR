@@ -7,7 +7,7 @@ import { App, Avatar, Badge, Button, Drawer, Dropdown, Grid, Layout as AntLayout
 import type { MenuProps } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router'
-import { fetchAgentReports, fetchApprovals, fetchFindingsPage, fetchStats, fetchSuppressions } from '../api'
+import { fetchAgentReports, fetchApprovals, fetchDeceptionConfig, fetchFindingsPage, fetchQuestions, fetchStats, fetchSuppressions } from '../api'
 import { errText, ROLE_KEY } from '../components/format'
 import { useI18n } from '../i18n'
 import { Logo } from '../components/Logo'
@@ -31,11 +31,13 @@ function useNavCounts(): Record<string, number | undefined> {
     refetchInterval: 10_000,
   })
   const suppressions = useQuery({ queryKey: ['suppressions'], queryFn: fetchSuppressions, refetchInterval: 60_000 })
+  const questions = useQuery({ queryKey: ['questions', 'open'], queryFn: () => fetchQuestions('open'), refetchInterval: 60_000 })
   // 未读报告：只算需要处理的，「无异常」只存档的不催
   const reports = useQuery({ queryKey: ['reports', group?.id], queryFn: () => fetchAgentReports(group!.id), enabled: !!group, refetchInterval: 30_000 })
   return {
     '/reports': reports.data?.filter(r => !r.read && r.level !== 'ok').length || undefined,
     '/suppressions': suppressions.data?.filter(s => s.status === 'proposed').length || undefined,
+    '/control': questions.data?.length || undefined,
     '/incidents': stats.data?.reviewIncidents,
     '/findings': findings.data?.total,
     '/approvals': approvals.data?.filter(a => a.status === 'pending').length,
@@ -49,19 +51,24 @@ const notifyOn = () => notifySupported && localStorage.getItem('desktopNotify') 
 function useDesktopAlerts(counts: Record<string, number | undefined>) {
   const { t } = useI18n()
   const navigate = useNavigate()
-  const last = useRef(counts)
+  const incidents = counts['/incidents']
+  const approvals = counts['/approvals']
+  const last = useRef<{ incidents: number | undefined; approvals: number | undefined }>({ incidents, approvals })
   useEffect(() => {
     const prev = last.current
-    last.current = counts
+    last.current = { incidents, approvals }
     if (!notifyOn() || !document.hidden) return
-    const rose = (path: string) => prev[path] !== undefined && (counts[path] ?? 0) > prev[path]!
     const fire = (title: string, to: string) => {
       const n = new Notification(title, { icon: '/favicon.svg', tag: to })
       n.onclick = () => { window.focus(); navigate(to); n.close() }
     }
-    if (rose('/incidents')) fire(t('notifyReview', { n: counts['/incidents']! }), '/incidents')
-    if (rose('/approvals')) fire(t('notifyApprovals', { n: counts['/approvals']! }), '/approvals')
-  })
+    if (prev.incidents !== undefined && (incidents ?? 0) > prev.incidents) {
+      fire(t('notifyReview', { n: incidents! }), '/incidents')
+    }
+    if (prev.approvals !== undefined && (approvals ?? 0) > prev.approvals) {
+      fire(t('notifyApprovals', { n: approvals! }), '/approvals')
+    }
+  }, [incidents, approvals, navigate, t])
 }
 
 // 待审批数：只有组 admin 能看审批，Pi 正阻塞等着人，所以挂在顶栏
@@ -188,8 +195,11 @@ function Shell() {
     document.title = `${review ? `(${review}) ` : ''}${pageKey ? `${t(pageKey)} · ` : ''}OpenXDR`
   }, [review, pageKey, t])
 
+  const deceptionCfg = useQuery({ queryKey: ['deception-config'], queryFn: fetchDeceptionConfig, staleTime: 60_000 })
+  const deceptionEnabled = deceptionCfg.data?.enabled === true
   const isGroupAdmin = isAdmin || groups.some(g => g.role === 'admin')
-  const visible = (x: { admin?: boolean; groupAdmin?: boolean }) => (!x.admin || isAdmin) && (!x.groupAdmin || isGroupAdmin)
+  const visible = (x: { path?: string; admin?: boolean; groupAdmin?: boolean }) =>
+    (!x.admin || isAdmin) && (!x.groupAdmin || isGroupAdmin) && (x.path !== '/decoys' || deceptionEnabled)
   const toItem = (n: NavItem) => ({
     key: n.path,
     icon: n.icon,

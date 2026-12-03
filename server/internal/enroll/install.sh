@@ -51,11 +51,26 @@ mv "$TMP" "$BIN"
 rm -f "$GRANT"
 trap - EXIT
 
+# 有桌面的主机顺带装托盘（只显示防护状态），agent 启动时布置桌面自启。
+# 分发目录里没有托盘程序就跳过，不影响接入
+if [ -d /etc/xdg/autostart ]; then
+  TRAY=$(mktemp)
+  if curl -fsSL "$BASE/api/enroll/tray/linux-$ARCH" -o "$TRAY"; then
+    chmod 755 "$TRAY"
+    mv "$TRAY" /usr/local/bin/openxdr-tray
+  else
+    rm -f "$TRAY"
+    echo "分发目录没有托盘程序，跳过"
+  fi
+fi
+
 cat >"$UNIT" <<'UNIT'
 [Unit]
 Description=OpenXDR endpoint agent
 After=network-online.target
 Wants=network-online.target
+# 永不放弃重启：默认 10 秒内起 5 次就停手，被反复 kill 或依赖抖动时 agent 会一直停着
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

@@ -10,6 +10,7 @@ import (
 	"openxdr/server/ent/alert"
 	"openxdr/server/ent/asset"
 	"openxdr/server/ent/command"
+	"openxdr/server/ent/contact"
 	"openxdr/server/ent/event"
 	"openxdr/server/ent/predicate"
 	"time"
@@ -328,6 +329,126 @@ func (_u *AssetUpdate) ClearSilentSince() *AssetUpdate {
 	return _u
 }
 
+// SetRetiredAt sets the "retired_at" field.
+func (_u *AssetUpdate) SetRetiredAt(v time.Time) *AssetUpdate {
+	_u.mutation.SetRetiredAt(v)
+	return _u
+}
+
+// SetNillableRetiredAt sets the "retired_at" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableRetiredAt(v *time.Time) *AssetUpdate {
+	if v != nil {
+		_u.SetRetiredAt(*v)
+	}
+	return _u
+}
+
+// ClearRetiredAt clears the value of the "retired_at" field.
+func (_u *AssetUpdate) ClearRetiredAt() *AssetUpdate {
+	_u.mutation.ClearRetiredAt()
+	return _u
+}
+
+// SetRetiredBy sets the "retired_by" field.
+func (_u *AssetUpdate) SetRetiredBy(v string) *AssetUpdate {
+	_u.mutation.SetRetiredBy(v)
+	return _u
+}
+
+// SetNillableRetiredBy sets the "retired_by" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableRetiredBy(v *string) *AssetUpdate {
+	if v != nil {
+		_u.SetRetiredBy(*v)
+	}
+	return _u
+}
+
+// ClearRetiredBy clears the value of the "retired_by" field.
+func (_u *AssetUpdate) ClearRetiredBy() *AssetUpdate {
+	_u.mutation.ClearRetiredBy()
+	return _u
+}
+
+// SetRetiredReason sets the "retired_reason" field.
+func (_u *AssetUpdate) SetRetiredReason(v string) *AssetUpdate {
+	_u.mutation.SetRetiredReason(v)
+	return _u
+}
+
+// SetNillableRetiredReason sets the "retired_reason" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableRetiredReason(v *string) *AssetUpdate {
+	if v != nil {
+		_u.SetRetiredReason(*v)
+	}
+	return _u
+}
+
+// ClearRetiredReason clears the value of the "retired_reason" field.
+func (_u *AssetUpdate) ClearRetiredReason() *AssetUpdate {
+	_u.mutation.ClearRetiredReason()
+	return _u
+}
+
+// SetParkedAt sets the "parked_at" field.
+func (_u *AssetUpdate) SetParkedAt(v time.Time) *AssetUpdate {
+	_u.mutation.SetParkedAt(v)
+	return _u
+}
+
+// SetNillableParkedAt sets the "parked_at" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableParkedAt(v *time.Time) *AssetUpdate {
+	if v != nil {
+		_u.SetParkedAt(*v)
+	}
+	return _u
+}
+
+// ClearParkedAt clears the value of the "parked_at" field.
+func (_u *AssetUpdate) ClearParkedAt() *AssetUpdate {
+	_u.mutation.ClearParkedAt()
+	return _u
+}
+
+// SetParkedBy sets the "parked_by" field.
+func (_u *AssetUpdate) SetParkedBy(v string) *AssetUpdate {
+	_u.mutation.SetParkedBy(v)
+	return _u
+}
+
+// SetNillableParkedBy sets the "parked_by" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableParkedBy(v *string) *AssetUpdate {
+	if v != nil {
+		_u.SetParkedBy(*v)
+	}
+	return _u
+}
+
+// ClearParkedBy clears the value of the "parked_by" field.
+func (_u *AssetUpdate) ClearParkedBy() *AssetUpdate {
+	_u.mutation.ClearParkedBy()
+	return _u
+}
+
+// SetParkedReason sets the "parked_reason" field.
+func (_u *AssetUpdate) SetParkedReason(v string) *AssetUpdate {
+	_u.mutation.SetParkedReason(v)
+	return _u
+}
+
+// SetNillableParkedReason sets the "parked_reason" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableParkedReason(v *string) *AssetUpdate {
+	if v != nil {
+		_u.SetParkedReason(*v)
+	}
+	return _u
+}
+
+// ClearParkedReason clears the value of the "parked_reason" field.
+func (_u *AssetUpdate) ClearParkedReason() *AssetUpdate {
+	_u.mutation.ClearParkedReason()
+	return _u
+}
+
 // SetHealthProblem sets the "health_problem" field.
 func (_u *AssetUpdate) SetHealthProblem(v string) *AssetUpdate {
 	_u.mutation.SetHealthProblem(v)
@@ -448,6 +569,24 @@ func (_u *AssetUpdate) SetNillableInventoryAt(v *time.Time) *AssetUpdate {
 // ClearInventoryAt clears the value of the "inventory_at" field.
 func (_u *AssetUpdate) ClearInventoryAt() *AssetUpdate {
 	_u.mutation.ClearInventoryAt()
+	return _u
+}
+
+// SetContainers sets the "containers" field.
+func (_u *AssetUpdate) SetContainers(v json.RawMessage) *AssetUpdate {
+	_u.mutation.SetContainers(v)
+	return _u
+}
+
+// AppendContainers appends value to the "containers" field.
+func (_u *AssetUpdate) AppendContainers(v json.RawMessage) *AssetUpdate {
+	_u.mutation.AppendContainers(v)
+	return _u
+}
+
+// ClearContainers clears the value of the "containers" field.
+func (_u *AssetUpdate) ClearContainers() *AssetUpdate {
+	_u.mutation.ClearContainers()
 	return _u
 }
 
@@ -762,6 +901,66 @@ func (_u *AssetUpdate) ClearAnnotateRequestedAt() *AssetUpdate {
 	return _u
 }
 
+// SetOwnerContactID sets the "owner_contact_id" field.
+func (_u *AssetUpdate) SetOwnerContactID(v uuid.UUID) *AssetUpdate {
+	_u.mutation.SetOwnerContactID(v)
+	return _u
+}
+
+// SetNillableOwnerContactID sets the "owner_contact_id" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableOwnerContactID(v *uuid.UUID) *AssetUpdate {
+	if v != nil {
+		_u.SetOwnerContactID(*v)
+	}
+	return _u
+}
+
+// ClearOwnerContactID clears the value of the "owner_contact_id" field.
+func (_u *AssetUpdate) ClearOwnerContactID() *AssetUpdate {
+	_u.mutation.ClearOwnerContactID()
+	return _u
+}
+
+// SetLocation sets the "location" field.
+func (_u *AssetUpdate) SetLocation(v string) *AssetUpdate {
+	_u.mutation.SetLocation(v)
+	return _u
+}
+
+// SetNillableLocation sets the "location" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableLocation(v *string) *AssetUpdate {
+	if v != nil {
+		_u.SetLocation(*v)
+	}
+	return _u
+}
+
+// ClearLocation clears the value of the "location" field.
+func (_u *AssetUpdate) ClearLocation() *AssetUpdate {
+	_u.mutation.ClearLocation()
+	return _u
+}
+
+// SetNotes sets the "notes" field.
+func (_u *AssetUpdate) SetNotes(v string) *AssetUpdate {
+	_u.mutation.SetNotes(v)
+	return _u
+}
+
+// SetNillableNotes sets the "notes" field if the given value is not nil.
+func (_u *AssetUpdate) SetNillableNotes(v *string) *AssetUpdate {
+	if v != nil {
+		_u.SetNotes(*v)
+	}
+	return _u
+}
+
+// ClearNotes clears the value of the "notes" field.
+func (_u *AssetUpdate) ClearNotes() *AssetUpdate {
+	_u.mutation.ClearNotes()
+	return _u
+}
+
 // AddEventIDs adds the "events" edge to the Event entity by IDs.
 func (_u *AssetUpdate) AddEventIDs(ids ...uuid.UUID) *AssetUpdate {
 	_u.mutation.AddEventIDs(ids...)
@@ -805,6 +1004,11 @@ func (_u *AssetUpdate) AddCommands(v ...*Command) *AssetUpdate {
 		ids[i] = v[i].ID
 	}
 	return _u.AddCommandIDs(ids...)
+}
+
+// SetOwnerContact sets the "owner_contact" edge to the Contact entity.
+func (_u *AssetUpdate) SetOwnerContact(v *Contact) *AssetUpdate {
+	return _u.SetOwnerContactID(v.ID)
 }
 
 // Mutation returns the AssetMutation object of the builder.
@@ -875,6 +1079,12 @@ func (_u *AssetUpdate) RemoveCommands(v ...*Command) *AssetUpdate {
 	return _u.RemoveCommandIDs(ids...)
 }
 
+// ClearOwnerContact clears the "owner_contact" edge to the Contact entity.
+func (_u *AssetUpdate) ClearOwnerContact() *AssetUpdate {
+	_u.mutation.ClearOwnerContact()
+	return _u
+}
+
 // Save executes the query and returns the number of nodes affected by the update operation.
 func (_u *AssetUpdate) Save(ctx context.Context) (int, error) {
 	return withHooks(ctx, _u.sqlSave, _u.mutation, _u.hooks)
@@ -907,6 +1117,11 @@ func (_u *AssetUpdate) check() error {
 	if v, ok := _u.mutation.ResponseTier(); ok {
 		if err := asset.ResponseTierValidator(v); err != nil {
 			return &ValidationError{Name: "response_tier", err: fmt.Errorf(`ent: validator failed for field "Asset.response_tier": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.Location(); ok {
+		if err := asset.LocationValidator(v); err != nil {
+			return &ValidationError{Name: "location", err: fmt.Errorf(`ent: validator failed for field "Asset.location": %w`, err)}
 		}
 	}
 	return nil
@@ -1031,6 +1246,42 @@ func (_u *AssetUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.SilentSinceCleared() {
 		_spec.ClearField(asset.FieldSilentSince, field.TypeTime)
 	}
+	if value, ok := _u.mutation.RetiredAt(); ok {
+		_spec.SetField(asset.FieldRetiredAt, field.TypeTime, value)
+	}
+	if _u.mutation.RetiredAtCleared() {
+		_spec.ClearField(asset.FieldRetiredAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.RetiredBy(); ok {
+		_spec.SetField(asset.FieldRetiredBy, field.TypeString, value)
+	}
+	if _u.mutation.RetiredByCleared() {
+		_spec.ClearField(asset.FieldRetiredBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.RetiredReason(); ok {
+		_spec.SetField(asset.FieldRetiredReason, field.TypeString, value)
+	}
+	if _u.mutation.RetiredReasonCleared() {
+		_spec.ClearField(asset.FieldRetiredReason, field.TypeString)
+	}
+	if value, ok := _u.mutation.ParkedAt(); ok {
+		_spec.SetField(asset.FieldParkedAt, field.TypeTime, value)
+	}
+	if _u.mutation.ParkedAtCleared() {
+		_spec.ClearField(asset.FieldParkedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.ParkedBy(); ok {
+		_spec.SetField(asset.FieldParkedBy, field.TypeString, value)
+	}
+	if _u.mutation.ParkedByCleared() {
+		_spec.ClearField(asset.FieldParkedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.ParkedReason(); ok {
+		_spec.SetField(asset.FieldParkedReason, field.TypeString, value)
+	}
+	if _u.mutation.ParkedReasonCleared() {
+		_spec.ClearField(asset.FieldParkedReason, field.TypeString)
+	}
 	if value, ok := _u.mutation.HealthProblem(); ok {
 		_spec.SetField(asset.FieldHealthProblem, field.TypeString, value)
 	}
@@ -1079,6 +1330,17 @@ func (_u *AssetUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.InventoryAtCleared() {
 		_spec.ClearField(asset.FieldInventoryAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.Containers(); ok {
+		_spec.SetField(asset.FieldContainers, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedContainers(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, asset.FieldContainers, value)
+		})
+	}
+	if _u.mutation.ContainersCleared() {
+		_spec.ClearField(asset.FieldContainers, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.Software(); ok {
 		_spec.SetField(asset.FieldSoftware, field.TypeJSON, value)
@@ -1198,6 +1460,18 @@ func (_u *AssetUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.AnnotateRequestedAtCleared() {
 		_spec.ClearField(asset.FieldAnnotateRequestedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.Location(); ok {
+		_spec.SetField(asset.FieldLocation, field.TypeString, value)
+	}
+	if _u.mutation.LocationCleared() {
+		_spec.ClearField(asset.FieldLocation, field.TypeString)
+	}
+	if value, ok := _u.mutation.Notes(); ok {
+		_spec.SetField(asset.FieldNotes, field.TypeString, value)
+	}
+	if _u.mutation.NotesCleared() {
+		_spec.ClearField(asset.FieldNotes, field.TypeString)
 	}
 	if _u.mutation.EventsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1327,6 +1601,35 @@ func (_u *AssetUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(command.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.OwnerContactCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: true,
+			Table:   asset.OwnerContactTable,
+			Columns: []string{asset.OwnerContactColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(contact.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.OwnerContactIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: true,
+			Table:   asset.OwnerContactTable,
+			Columns: []string{asset.OwnerContactColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(contact.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {
@@ -1648,6 +1951,126 @@ func (_u *AssetUpdateOne) ClearSilentSince() *AssetUpdateOne {
 	return _u
 }
 
+// SetRetiredAt sets the "retired_at" field.
+func (_u *AssetUpdateOne) SetRetiredAt(v time.Time) *AssetUpdateOne {
+	_u.mutation.SetRetiredAt(v)
+	return _u
+}
+
+// SetNillableRetiredAt sets the "retired_at" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableRetiredAt(v *time.Time) *AssetUpdateOne {
+	if v != nil {
+		_u.SetRetiredAt(*v)
+	}
+	return _u
+}
+
+// ClearRetiredAt clears the value of the "retired_at" field.
+func (_u *AssetUpdateOne) ClearRetiredAt() *AssetUpdateOne {
+	_u.mutation.ClearRetiredAt()
+	return _u
+}
+
+// SetRetiredBy sets the "retired_by" field.
+func (_u *AssetUpdateOne) SetRetiredBy(v string) *AssetUpdateOne {
+	_u.mutation.SetRetiredBy(v)
+	return _u
+}
+
+// SetNillableRetiredBy sets the "retired_by" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableRetiredBy(v *string) *AssetUpdateOne {
+	if v != nil {
+		_u.SetRetiredBy(*v)
+	}
+	return _u
+}
+
+// ClearRetiredBy clears the value of the "retired_by" field.
+func (_u *AssetUpdateOne) ClearRetiredBy() *AssetUpdateOne {
+	_u.mutation.ClearRetiredBy()
+	return _u
+}
+
+// SetRetiredReason sets the "retired_reason" field.
+func (_u *AssetUpdateOne) SetRetiredReason(v string) *AssetUpdateOne {
+	_u.mutation.SetRetiredReason(v)
+	return _u
+}
+
+// SetNillableRetiredReason sets the "retired_reason" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableRetiredReason(v *string) *AssetUpdateOne {
+	if v != nil {
+		_u.SetRetiredReason(*v)
+	}
+	return _u
+}
+
+// ClearRetiredReason clears the value of the "retired_reason" field.
+func (_u *AssetUpdateOne) ClearRetiredReason() *AssetUpdateOne {
+	_u.mutation.ClearRetiredReason()
+	return _u
+}
+
+// SetParkedAt sets the "parked_at" field.
+func (_u *AssetUpdateOne) SetParkedAt(v time.Time) *AssetUpdateOne {
+	_u.mutation.SetParkedAt(v)
+	return _u
+}
+
+// SetNillableParkedAt sets the "parked_at" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableParkedAt(v *time.Time) *AssetUpdateOne {
+	if v != nil {
+		_u.SetParkedAt(*v)
+	}
+	return _u
+}
+
+// ClearParkedAt clears the value of the "parked_at" field.
+func (_u *AssetUpdateOne) ClearParkedAt() *AssetUpdateOne {
+	_u.mutation.ClearParkedAt()
+	return _u
+}
+
+// SetParkedBy sets the "parked_by" field.
+func (_u *AssetUpdateOne) SetParkedBy(v string) *AssetUpdateOne {
+	_u.mutation.SetParkedBy(v)
+	return _u
+}
+
+// SetNillableParkedBy sets the "parked_by" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableParkedBy(v *string) *AssetUpdateOne {
+	if v != nil {
+		_u.SetParkedBy(*v)
+	}
+	return _u
+}
+
+// ClearParkedBy clears the value of the "parked_by" field.
+func (_u *AssetUpdateOne) ClearParkedBy() *AssetUpdateOne {
+	_u.mutation.ClearParkedBy()
+	return _u
+}
+
+// SetParkedReason sets the "parked_reason" field.
+func (_u *AssetUpdateOne) SetParkedReason(v string) *AssetUpdateOne {
+	_u.mutation.SetParkedReason(v)
+	return _u
+}
+
+// SetNillableParkedReason sets the "parked_reason" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableParkedReason(v *string) *AssetUpdateOne {
+	if v != nil {
+		_u.SetParkedReason(*v)
+	}
+	return _u
+}
+
+// ClearParkedReason clears the value of the "parked_reason" field.
+func (_u *AssetUpdateOne) ClearParkedReason() *AssetUpdateOne {
+	_u.mutation.ClearParkedReason()
+	return _u
+}
+
 // SetHealthProblem sets the "health_problem" field.
 func (_u *AssetUpdateOne) SetHealthProblem(v string) *AssetUpdateOne {
 	_u.mutation.SetHealthProblem(v)
@@ -1768,6 +2191,24 @@ func (_u *AssetUpdateOne) SetNillableInventoryAt(v *time.Time) *AssetUpdateOne {
 // ClearInventoryAt clears the value of the "inventory_at" field.
 func (_u *AssetUpdateOne) ClearInventoryAt() *AssetUpdateOne {
 	_u.mutation.ClearInventoryAt()
+	return _u
+}
+
+// SetContainers sets the "containers" field.
+func (_u *AssetUpdateOne) SetContainers(v json.RawMessage) *AssetUpdateOne {
+	_u.mutation.SetContainers(v)
+	return _u
+}
+
+// AppendContainers appends value to the "containers" field.
+func (_u *AssetUpdateOne) AppendContainers(v json.RawMessage) *AssetUpdateOne {
+	_u.mutation.AppendContainers(v)
+	return _u
+}
+
+// ClearContainers clears the value of the "containers" field.
+func (_u *AssetUpdateOne) ClearContainers() *AssetUpdateOne {
+	_u.mutation.ClearContainers()
 	return _u
 }
 
@@ -2082,6 +2523,66 @@ func (_u *AssetUpdateOne) ClearAnnotateRequestedAt() *AssetUpdateOne {
 	return _u
 }
 
+// SetOwnerContactID sets the "owner_contact_id" field.
+func (_u *AssetUpdateOne) SetOwnerContactID(v uuid.UUID) *AssetUpdateOne {
+	_u.mutation.SetOwnerContactID(v)
+	return _u
+}
+
+// SetNillableOwnerContactID sets the "owner_contact_id" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableOwnerContactID(v *uuid.UUID) *AssetUpdateOne {
+	if v != nil {
+		_u.SetOwnerContactID(*v)
+	}
+	return _u
+}
+
+// ClearOwnerContactID clears the value of the "owner_contact_id" field.
+func (_u *AssetUpdateOne) ClearOwnerContactID() *AssetUpdateOne {
+	_u.mutation.ClearOwnerContactID()
+	return _u
+}
+
+// SetLocation sets the "location" field.
+func (_u *AssetUpdateOne) SetLocation(v string) *AssetUpdateOne {
+	_u.mutation.SetLocation(v)
+	return _u
+}
+
+// SetNillableLocation sets the "location" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableLocation(v *string) *AssetUpdateOne {
+	if v != nil {
+		_u.SetLocation(*v)
+	}
+	return _u
+}
+
+// ClearLocation clears the value of the "location" field.
+func (_u *AssetUpdateOne) ClearLocation() *AssetUpdateOne {
+	_u.mutation.ClearLocation()
+	return _u
+}
+
+// SetNotes sets the "notes" field.
+func (_u *AssetUpdateOne) SetNotes(v string) *AssetUpdateOne {
+	_u.mutation.SetNotes(v)
+	return _u
+}
+
+// SetNillableNotes sets the "notes" field if the given value is not nil.
+func (_u *AssetUpdateOne) SetNillableNotes(v *string) *AssetUpdateOne {
+	if v != nil {
+		_u.SetNotes(*v)
+	}
+	return _u
+}
+
+// ClearNotes clears the value of the "notes" field.
+func (_u *AssetUpdateOne) ClearNotes() *AssetUpdateOne {
+	_u.mutation.ClearNotes()
+	return _u
+}
+
 // AddEventIDs adds the "events" edge to the Event entity by IDs.
 func (_u *AssetUpdateOne) AddEventIDs(ids ...uuid.UUID) *AssetUpdateOne {
 	_u.mutation.AddEventIDs(ids...)
@@ -2125,6 +2626,11 @@ func (_u *AssetUpdateOne) AddCommands(v ...*Command) *AssetUpdateOne {
 		ids[i] = v[i].ID
 	}
 	return _u.AddCommandIDs(ids...)
+}
+
+// SetOwnerContact sets the "owner_contact" edge to the Contact entity.
+func (_u *AssetUpdateOne) SetOwnerContact(v *Contact) *AssetUpdateOne {
+	return _u.SetOwnerContactID(v.ID)
 }
 
 // Mutation returns the AssetMutation object of the builder.
@@ -2195,6 +2701,12 @@ func (_u *AssetUpdateOne) RemoveCommands(v ...*Command) *AssetUpdateOne {
 	return _u.RemoveCommandIDs(ids...)
 }
 
+// ClearOwnerContact clears the "owner_contact" edge to the Contact entity.
+func (_u *AssetUpdateOne) ClearOwnerContact() *AssetUpdateOne {
+	_u.mutation.ClearOwnerContact()
+	return _u
+}
+
 // Where appends a list predicates to the AssetUpdate builder.
 func (_u *AssetUpdateOne) Where(ps ...predicate.Asset) *AssetUpdateOne {
 	_u.mutation.Where(ps...)
@@ -2240,6 +2752,11 @@ func (_u *AssetUpdateOne) check() error {
 	if v, ok := _u.mutation.ResponseTier(); ok {
 		if err := asset.ResponseTierValidator(v); err != nil {
 			return &ValidationError{Name: "response_tier", err: fmt.Errorf(`ent: validator failed for field "Asset.response_tier": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.Location(); ok {
+		if err := asset.LocationValidator(v); err != nil {
+			return &ValidationError{Name: "location", err: fmt.Errorf(`ent: validator failed for field "Asset.location": %w`, err)}
 		}
 	}
 	return nil
@@ -2381,6 +2898,42 @@ func (_u *AssetUpdateOne) sqlSave(ctx context.Context) (_node *Asset, err error)
 	if _u.mutation.SilentSinceCleared() {
 		_spec.ClearField(asset.FieldSilentSince, field.TypeTime)
 	}
+	if value, ok := _u.mutation.RetiredAt(); ok {
+		_spec.SetField(asset.FieldRetiredAt, field.TypeTime, value)
+	}
+	if _u.mutation.RetiredAtCleared() {
+		_spec.ClearField(asset.FieldRetiredAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.RetiredBy(); ok {
+		_spec.SetField(asset.FieldRetiredBy, field.TypeString, value)
+	}
+	if _u.mutation.RetiredByCleared() {
+		_spec.ClearField(asset.FieldRetiredBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.RetiredReason(); ok {
+		_spec.SetField(asset.FieldRetiredReason, field.TypeString, value)
+	}
+	if _u.mutation.RetiredReasonCleared() {
+		_spec.ClearField(asset.FieldRetiredReason, field.TypeString)
+	}
+	if value, ok := _u.mutation.ParkedAt(); ok {
+		_spec.SetField(asset.FieldParkedAt, field.TypeTime, value)
+	}
+	if _u.mutation.ParkedAtCleared() {
+		_spec.ClearField(asset.FieldParkedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.ParkedBy(); ok {
+		_spec.SetField(asset.FieldParkedBy, field.TypeString, value)
+	}
+	if _u.mutation.ParkedByCleared() {
+		_spec.ClearField(asset.FieldParkedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.ParkedReason(); ok {
+		_spec.SetField(asset.FieldParkedReason, field.TypeString, value)
+	}
+	if _u.mutation.ParkedReasonCleared() {
+		_spec.ClearField(asset.FieldParkedReason, field.TypeString)
+	}
 	if value, ok := _u.mutation.HealthProblem(); ok {
 		_spec.SetField(asset.FieldHealthProblem, field.TypeString, value)
 	}
@@ -2429,6 +2982,17 @@ func (_u *AssetUpdateOne) sqlSave(ctx context.Context) (_node *Asset, err error)
 	}
 	if _u.mutation.InventoryAtCleared() {
 		_spec.ClearField(asset.FieldInventoryAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.Containers(); ok {
+		_spec.SetField(asset.FieldContainers, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedContainers(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, asset.FieldContainers, value)
+		})
+	}
+	if _u.mutation.ContainersCleared() {
+		_spec.ClearField(asset.FieldContainers, field.TypeJSON)
 	}
 	if value, ok := _u.mutation.Software(); ok {
 		_spec.SetField(asset.FieldSoftware, field.TypeJSON, value)
@@ -2548,6 +3112,18 @@ func (_u *AssetUpdateOne) sqlSave(ctx context.Context) (_node *Asset, err error)
 	}
 	if _u.mutation.AnnotateRequestedAtCleared() {
 		_spec.ClearField(asset.FieldAnnotateRequestedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.Location(); ok {
+		_spec.SetField(asset.FieldLocation, field.TypeString, value)
+	}
+	if _u.mutation.LocationCleared() {
+		_spec.ClearField(asset.FieldLocation, field.TypeString)
+	}
+	if value, ok := _u.mutation.Notes(); ok {
+		_spec.SetField(asset.FieldNotes, field.TypeString, value)
+	}
+	if _u.mutation.NotesCleared() {
+		_spec.ClearField(asset.FieldNotes, field.TypeString)
 	}
 	if _u.mutation.EventsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -2677,6 +3253,35 @@ func (_u *AssetUpdateOne) sqlSave(ctx context.Context) (_node *Asset, err error)
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(command.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.OwnerContactCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: true,
+			Table:   asset.OwnerContactTable,
+			Columns: []string{asset.OwnerContactColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(contact.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.OwnerContactIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.M2O,
+			Inverse: true,
+			Table:   asset.OwnerContactTable,
+			Columns: []string{asset.OwnerContactColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(contact.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {

@@ -25,7 +25,7 @@
 ```
 correlate：未归属告警 → incident（10s 一批）
 triage：   新 incident / 待重研判 → LLM 研判 → verdict（30s 一批，需 AI_MODEL；节奏见「研判节奏」）
-notify：   研判后事件 → webhook（30s 一批，benign 不推，高危 benign 照推待复核）
+notify：   研判后事件 → webhook（30s 一批，benign 不推；高危告警没有主机事实兜底、或含严重级告警的 benign 进待复核，每天合并推一条「高危良性待确认」）
 ueba：     扫进程事件维护基线，首次出现合成 low 告警进同一管线（30s 一批）
 beacon：   增量读出站连接，新出现的规律公网外联合成 medium 告警（300s 一批）
 janitor：  过期事件/会话清理（60min 一批，告警引用的证据不删）
@@ -53,14 +53,16 @@ sensor 与 syslog 路径结构相同，仅去重指纹与资产归属不同
 | 维度 | 支持 | 不支持（拒绝加载） |
 |---|---|---|
 | 修饰符 | `contains / startswith / endswith / re / all / cidr / windash`，正则标志 `i / m / s` | `base64`、`base64offset`、`fieldref` 等其余一切 |
-| 条件 | `not/and/or`、括号、优先级 not>and>or；`1/all/any of them/pattern*`（`condition.go:9,176-217`） | 统计型条件 `count/min/max/avg/sum/near`（`engine.go:537-539`） |
+| 条件 | `not/and/or`、括号、优先级 not>and>or；`1/all/any of them/pattern*`（`condition.go:9,176-217`） | 统计型条件 `count/min/max/avg/sum/near`（`engine.go:537-539`）；引用不存在的 selection、`of` 一个 selection 都没匹配上（恒假，套上 not 就恒真） |
 | product | `windows / linux / macos`（`engine.go:153-155`） | 其余 product；既无 category 又无 product 的规则（`engine.go:595-606`） |
 | category | 见下方映射表 | 未知 category（报"数据源未覆盖"，`engine.go:588-592`） |
 
 修饰符语义：`re` 强制 `(?i)`（`m`、`s` 标志照常生效）；无通配符走 strings 精确/包含/前后缀（小写
-比较）；有 `*?` 通配符 QuoteMeta 后转正则；值列表默认 OR，`|all` 转 AND；
+比较）；有 `*?` 通配符 QuoteMeta 后转正则（`(?is)`，`*` 跨换行；关键字 selection 在以换行分隔字段的平铺串里搜，
+不跨换行）；值列表默认 OR，`|all` 转 AND；
 值为 `null` 表示字段必须缺失；`cidr` 按网段匹配地址（含 v4 映射的 v6）；`windash` 把参数前缀的 `-`
-展开成 `-`、`/` 与几种长破折号写法。
+展开成 `-`、`/` 与几种长破折号写法，同一取值的各写法之间是 OR（与 `|all` 组合时每个取值命中任一写法即可）。
+事件里的 JSON 数字按十进制原样比较（`1234567` 不会变成 `1.234567e+06`）。
 
 字段对齐：除了字段名映射（`fieldMap`），取值约定也要对上——`Initiated: true/false` 翻译成事件里的
 `outbound/inbound`；`User` 取 `actor.user.name`，求值前由信封上的用户名补进去（入库的原始事件不改）；
@@ -94,6 +96,10 @@ sensor 与 syslog 路径结构相同，仅去重指纹与资产归属不同
 - **热重载**：周期扫描（`RULES_RELOAD_SECONDS` 默认 30s，0 关闭），指纹=
   全部 yml 文件的路径+内容 SHA-256，变化则整体重载、`atomic.Pointer` 原子
   切换；编译失败的规则只跳过该条，不影响旧规则集（`engine.go:399-439`）
+- **自定义规则**：控制台「检测规则 → 自定义规则」新建或导入的 Sigma 规则存 `custom_rules` 表，
+  由 `sigma.Overlay` 叠在规则目录之上（`internal/customrule` 各节点按同一周期读库，内容变了整体重编译、原子切换）。
+  准入与规则目录同一套编译口径，另要求显式 `id`、不得与规则目录重名、不收信号规则（时序快照只认规则目录）。
+  Elastic、Wazuh 规则不直接导入：查询语言与字段模型不同，部分转换会悄悄漏检，请先转成 Sigma
 - **严重度**：informational1/low2/medium3/high4/critical5，默认 3
   （`engine.go:130-132`）
 - **ATT&CK 标签**：解析 Sigma `tags` 的 `attack.` 前缀，技术匹配
@@ -114,7 +120,7 @@ sensor 与 syslog 路径结构相同，仅去重指纹与资产归属不同
 - 信号规则：`rules/signals/` 下带 `openxdr_signal: true`（级别必须 informational）的规则只作时序规则的输入，
   命中不单独告警、不进去重 / 关联 / 研判 / 通知，未启用时序检测时不生效；detectcheck 用 `expect: signal` 表达，
   回测单列其命中量与候选量，见 [时序检测 · 信号规则](temporal-detection.md#信号规则)
-- SigmaHQ 社区规则：`rules/sigmahq/` 收录 Linux 进程 / 文件 / 网络与 DNS 规则（131 条，DRL 1.1），
+- SigmaHQ 社区规则：`rules/sigmahq/` 收录 Linux 进程 / 文件 / 网络与 DNS 规则（128 条，DRL 1.1），
   引入前在生产数据上回测，低价值高频与误报的列在 `excluded.txt` 不引入；同步方式见该目录 README。
   社区规则的许可要求基于命中的消息保留作者：告警、事件、报告、通知、规则页都带规则作者
 - 对 SigmaHQ 全库实测（2026-10）：Linux 211 条可加载 211 条；Windows 2420 条可加载 2180 条，
@@ -131,7 +137,7 @@ sensor 与 syslog 路径结构相同，仅去重指纹与资产归属不同
   无独立 JA3 类型，但事件提取时 `ja3_hash` 键归入 hash 碰撞，JA3 实际
   走 hash 通道（`store.go:208`）
 - **事件侧提取**：不枚举字段路径，按键名递归收集——`ip`→IP（含 DNS 应答
-  `answers[].ip`）；`hostname`/`sni`→域名（小写、去尾点）；
+  `answers[].ip`，与入库同一口径规范化：v4 映射的 v6 解映射、IPv6 小写压缩，解析不了的原样）；`hostname`/`sni`→域名（小写、去尾点）；
   `sha256/sha1/md5/hashes/hash/ja3_hash/ja3s_hash`→哈希（`store.go:189-211`）
 - **匹配**：内存索引 `kind:value`；域名**逐级后缀碰撞**
   （`a.b.evil.com` 依次试 `a.b.evil.com / b.evil.com / evil.com`），
@@ -144,10 +150,12 @@ sensor 与 syslog 路径结构相同，仅去重指纹与资产归属不同
   `matched_count`/`last_matched_at`；周期 reload（`INTEL_RELOAD_SECONDS`
   默认 30s），API 增删后立即 reload（`store.go:127,154-180`）
 - **导入**：`detectKind` 自动识别——IP 字面量→ip；32/40/64 位十六进制
-  →hash；其余→domain；重复条目跳过（`api/intel.go:205-214`）
-- **订阅**（`intel/feeds.go`）：内置 `Catalog` 四个公开源（Feodo / ThreatFox /
-  URLhaus / ET compromised）；ThreatFox 与 URLhaus 使用认证导出，前者读取单 CSV 的 ZIP，
-  压缩包与解压内容各限 50 MiB，拒绝多文件或损坏包。密钥来自外部情报配置或 `ABUSE_CH_AUTH_KEY`。开关存 `settings.intel_feeds`（从未保存过时全开），
+  →hash；其余→domain。同来源重复导入即更新（刷新 severity 与 `expires_at`，不产生重复），
+  其他来源已有的值跳过；`replace` 时同一事务内撤销该来源下本次清单没有的旧条目。
+  `feed:` 前缀的来源保留给订阅，导入与按来源撤销（`DELETE /api/intel?source=`）都拒绝（`api/intel.go`）
+- **订阅**（`intel/feeds.go`）：内置 `Catalog` 五个公开源（Feodo / ThreatFox /
+  URLhaus / ET compromised / NetAPI）；ThreatFox 与 URLhaus 使用认证导出，前者读取单 CSV 的 ZIP，
+  压缩包与解压内容各限 50 MiB，拒绝多文件或损坏包。密钥来自外部情报配置或 `ABUSE_CH_AUTH_KEY`。开关存 `settings.intel_feeds`（从未保存过时开启除 `Optional` 可选源外的全部源），
   同步结果存 `settings.intel_feed_status`。仅配置记录不存在时采用默认值；读取失败、`null`、缺少 `enabled` 数组、字段类型损坏或存在未知源 ID 时终止同步，
   不请求外部源、不删除旧情报，列表接口明确返回错误。`RunLeader("intel-feeds")` 启动即同步、之后
   每 `INTEL_FEED_INTERVAL_HOURS`（默认 6）小时一次；控制台改开关或「立即同步」走同一
@@ -163,6 +171,11 @@ sensor 与 syslog 路径结构相同，仅去重指纹与资产归属不同
   ThreatFox 的 `url` 只取主机为 IP 的，避免公共平台主机名误伤。情报列表接口默认不含
   订阅条目，订阅状态与命中过的订阅情报走 `/api/intel/feeds`；`syncedAt` 仅记录最近成功，
   `attemptedAt` 记录最近尝试，失败不会刷新成功时间。旧版失败记录的成功时间无法还原时留空。
+- **可选源**：`Feed.Optional` 的源从未保存过开关时不开启，只在管理员于控制台打开后拉取。目前只有 NetAPI
+  （`https://netapi.com/api2/netapi-compromised-ips.txt`，近 48 小时攻击蜜罐传感器的 IPv4，每行一个地址，按
+  `parseList` 解析），以口令猜解为主，开放公网端口的主机会持续命中，所以默认关闭。内网与保留地址同样剔除。
+  数据为 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 许可，`Feed.Attribution` 指向其说明页
+  <https://netapi.com/compromised-ips/>，`/api/intel/feeds` 以 `attribution` 返回，控制台显示在源名称旁。
 
 ### 情报订阅离线验证
 
@@ -238,11 +251,25 @@ go -C server test -tags integration -p 1 ./internal/intel ./internal/api -run 'T
     （每个取值一条 `equals` 条件，同一（规则、主机）一轮最多 5 条）；这些命中都出自同一个进程映像时再加一条 `process.file.path` 条件。
     shell、脚本解释器与 cmd / powershell / mshta / rundll32 等通用映像不算实体（攻击同样经由它们执行，按它们压等于压整条规则）。
     事件体已过保留期的命中不知道是哪个值：属实与未结案的从严算进每个取值，误报的不算。
+    没有取值单独够数时再试临时目录前缀：`/tmp/`、`/var/tmp/` 下第一级目录名去掉随机部分后按 `contains` 收窄——
+    结尾 4 位以上数字（`/tmp/go-build3516107513/…` → `/tmp/go-build`），或最后一个 `-` 后是 6–16 位含数字的小写字母、数字、下划线随机串
+    （`/tmp/sibyl-rank-driver-fixture-ytj5vu6x/…` → `/tmp/sibyl-rank-driver-fixture-`）；剩下的前缀至少 4 个字符。
     **没有任何取值单独够数**（实体分散）且整条规则过门槛时才出不带条件的整条规则草案，理由与依据里标明「整条规则」。平台合成规则（`xdr:` 开头，如首次出现检测）不出整条规则草案：它们的每条命中本来就是不同实体，整条压掉等于关掉这台主机上的这项检测。
   - 草案即 `status=proposed` 的抑制（`created_by=fp-stats`），挂进上面同一个组管理员审批流程，批准前不进索引；
     带依据（计入的事件、谁判的、比例、未计入的数量）与建议有效期 `FP_SUPPRESS_DAYS`（30，1–90）。
   - 不重复：同（规则、主机或全局）已有生效且范围不比草案窄的抑制、或与草案互相包含的待批草案时不生成；
     `FP_SUPPRESS_COOLDOWN_DAYS`（30）天内被拒过的，范围不比它窄的草案不再生成（拒了窄的，宽的更不提；更窄的可以再问）。
+  - **研判良性模式草案**（`created_by=fp-stats-ai`）：人工误报这一路要有人先结案，没人看时同一模式会一直冒出新事件、永远攒不够数。
+    第二路把未结案、AI 研判为 `benign` 的事件与人工误报一起算（人工一路里它们仍按未结案进分母），门槛、窄优先、高危排除与上面相同，
+    但**只出按实体收窄的草案**，不出整条规则的；人工一路同范围已出草案时不重复。依据标 `basis=ai_benign` 并单列研判良性的数量与事件。
+    依据出自 AI，**AI 审计员不代批**（`suppressreview` 一律留给组管理员），否则就是 AI 研判 → AI 统计 → AI 批准的自提自批；
+    人从逐个事件结案变成按模式批一次。
+- **内置已知良性链**（`rules/benign-chains/*.yml`，`suppress/builtin.go`）：启动时以 `created_by=builtin` 同步进 `suppressions` 表（累计命中与管理员停用状态跨重启保留，不可删除，AI 不能改动）。支持按同资产 `events` 进程父链在近 3 天窗口内向前回溯最多 8 跳（及早于窗口的长驻守护进程靠 `parent_process` 尾部回退）核对分组祖先条件 `ancestor.*`，配合 `startswith / re / not_contains` 锁定不可伪造的绝对路径与完整命令行组合；`BuiltinAllowedRule` 硬性限制 `severity ≤ 3` 并拒绝凭据窃取、清痕迹、削弱防御、破坏、持久化、容器逃逸与情报/诱饵命中。反事实语料见 `validation/benign_chains.yml`（由 `cmd/detectcheck --strict` 校验），`cmd/backtest` 同时输出良性链在真实数据上的压掉计数。
+- **抑制生效后回头结案**（`server/internal/suppressclose`，单活租约 `suppression-retro-close`，默认每 `SUPPRESSION_RETRO_CLOSE_MINUTES`（10）分钟一轮）：
+  抑制只挡新命中，批准之前已经成了事件的同一模式仍挂在未结案里。每轮按生效抑制找带其规则命中的未结案事件，
+  **全部告警**都能读到原始事件、且各自被某条生效抑制覆盖（与入库同一套匹配，只查不计命中数）、AI 研判为 `benign`、没有人工接管时，
+  按 `false_positive` 结案：结案人 `system`、来源 `suppression`、说明列出覆盖它的抑制；研判时间对不上（期间重研判或有人处理）的下一轮再看。
+  研判可疑或恶意的不收——抑制说这类命中是噪声，研判说这个事件里还有别的疑点。来源非空，误报统计不把它当人工误报，抑制不会自己喂大自己。
 
 ## 爆破得手升级（`internal/ingest/processor.go` 与旧接入路径 `internal/grpcsvc/bruteforce.go`）
 
@@ -273,10 +300,10 @@ go -C server test -tags integration -p 1 ./internal/intel ./internal/api -run 'T
   回看只扫这张小表，不碰按天分区的 events。同一源主机的记证据、计数与出告警在事务锁（`lateral-spray|<源主机>`）下串行，
   集群多节点并发处理不同受害主机时互相看得见；重投的事件被事件主键拦住，不重复计。
 - 条件：以触发事件为终点回看 **60 分钟**，不同受害主机 **≥ 3 台**（常量，不开配置）。受害主机的事件跨 agent 乱序到达时较早那条凑不齐，喷洒持续时后续事件照样凑齐。
-  取 60 分钟：2026-11-02 的跳板是一台一台换着打的（node2 23:10、node1 23:11、lizhen-dev 23:30），10 分钟凑不齐三台。
-  误报面（生产只读副本，2026-10-31 20:00 至 11-03 20:00 UTC）：来源是纳管主机地址的 3002 事件 6314 条，其中登录失败 343 条、全部来自 10.1.1.170（这次攻击），
-  按 60 分钟回放只在 23:30:01 触发一次；其余是纳管主机之间的密钥登录成功（node2→node1 的 patroni 5775 条、termix 运维 108 条到 18 台、lizhen-dev 85 条），
-  成功且没有告警的登录不计。管理员经 WireGuard 进来的地址 10.1.1.3（vpn-proxy）不是纳管资产，永远不是来源。被告警命中的入站同期只有这次攻击。
+  取 60 分钟：2026-11-02 的跳板是一台一台换着打的（node2 23:10、node1 23:11、dev-a 23:30），10 分钟凑不齐三台。
+  误报面（生产只读副本，2026-10-31 20:00 至 11-03 20:00 UTC）：来源是纳管主机地址的 3002 事件 6314 条，其中登录失败 343 条、全部来自 10.0.0.170（这次攻击），
+  按 60 分钟回放只在 23:30:01 触发一次；其余是纳管主机之间的密钥登录成功（node2→node1 的 patroni 5775 条、termix 运维 108 条到 18 台、dev-a 85 条），
+  成功且没有告警的登录不计。管理员经 WireGuard 进来的地址 10.0.0.3（运维 VPN 出口）不是纳管资产，永远不是来源。被告警命中的入站同期只有这次攻击。
 - 合成告警 `rule_id = "xdr:internal-lateral-spray"`，severity=5，落在**源主机**上、**不挂事件**（触发它的是别的主机、可能是别组的事件，
   挂上去会把受害方的事件原文露给源主机所在的组）；指纹 `xdr:internal-lateral-spray|<源主机>`，可抑制。去重窗口也是 60 分钟、从首条起算
   （不用通用的 `ALERT_DEDUP_WINDOW_MINUTES`）：一轮喷洒在源主机上只留一条，`ts` 是首次达到阈值的时刻；之后每条仍达到阈值的证据事件
@@ -286,6 +313,55 @@ go -C server test -tags integration -p 1 ./internal/intel ./internal/api -run 'T
 - 关联：这条告警按受害方横向的同一取法并进源主机的 incident（见「关联」），受害主机上的告警同样并进去，图上是源到各受害主机的横向边。
 - 已知局限：只有入库处理器路径（旧的无事件总线 gRPC 路径没有）；来源是地址，NAT 后面的主机、地址漂移认不出；
   源主机上的平台指令拉起的 ssh 失败在受害方看不出来源，照常计数。
+
+## agent 被停止与失联（`server/internal/liveness`、`rules/*openxdr_agent*`）
+
+拿下主机后先停 agent 是常见动作。只看「多久没心跳」，被停和断网、崩溃分不开，优先级也一样低。
+目标是「动了就被看见、看见就高优先级」，不追求挡住 root / 管理员。
+
+**停止告知**：agent 收到 SIGTERM / SIGINT（Windows 控制台 CTRL_C / CTRL_BREAK）时最后报一次健康快照，带可选字段
+`stopping: {atUnixMs, signal, senderPid, senderComm, systemState, shutdown}`（发送方 pid 为 0 表示拿不到；
+`shutdown` 由 agent 按 `systemctl is-system-running` = `stopping` 判定，`degraded` 不算关机）。平时快照不带这个字段。
+`grpcsvc/health.go` 严格校验（信号只认这四种、停止时刻与采样时刻相差不超过 5 分钟、文字有界且不含控制字符），
+不合格整份拒绝；通过的随 `collector_health` 原样落库，资产列表接口的 `collectorHealth.stopping` 配合 `silentSince` 即可显示「被停止」。
+
+**失联时才判**（巡视器启动先等满 `AGENT_SILENT_MINUTES` 的约束不变）：失联的资产看最后一份快照——
+
+| 快照 | 处理 |
+|---|---|
+| 有 `stopping`，`shutdown=false` | 落一条 `xdr:agent-stopped`（4 级，告警时间取停止时刻，与同一时刻的停服命令告警进同一关联窗口），正文写谁（senderComm/pid）、什么信号、何时停、系统状态；进关联与研判，研判结合运维意图、维护窗口与平台指令判断。单独推「N 台主机 agent 被停止」。同一次停止只落一条（推送失败重试也不重复） |
+| 有 `stopping`，`shutdown=true` | 主机关机或重启没回来：照常推「N 台主机失联」，该行注明关机，不出告警 |
+| 没有，或告知之后指令通道又刷过一分钟以上心跳（停下的那个进程之后 agent 又起来过） | 原有失联逻辑 |
+
+`systemctl restart`、自动升级、维护重启都会在失联阈值内回来，等不到判定，不会告警。恢复后下一份快照不带 `stopping`，自然覆盖。
+`xdr:agent-stopped` 列入已知自动化的高危例外（关防护），从运维自动化来源来的也照常研判。平台节点上同时还有
+`xdr:core-agent-silent`（selfwatch，5 分钟），两者各自独立。
+
+**检测规则**（平台指令拉起的命中由 cmdorigin 挂到指令上、不进研判，无需额外豁免；运维意图交给研判）：
+
+- `lnx_openxdr_agent_stop`（high，T1562.001 / T1489）：`systemctl stop|disable|mask|kill … openxdr-agent`、
+  `service openxdr-agent stop`、`pkill|killall … openxdr`、`sh -c` 里 `kill $(pidof|pgrep … openxdr)`。不跨 `; & |` 拼接；
+  `restart`、`status` 不算。直接 `kill <pid>` 只有数字，认不出目标，不写
+- `lnx_openxdr_agent_removal`（high，T1562.001）：包管理器 remove/purge/erase openxdr、`dpkg -r/-P`、`rpm -e`，
+  `rm` 删二进制、unit、`/etc/openxdr`（接入凭据）、`/var/lib/openxdr`（本地缓存）
+- `lnx_openxdr_agent_unit_tamper`（medium，T1562.001，file_event）：`/etc/systemd/system/openxdr-agent.service` 被改、删、移走，
+  或 drop-in 目录有任何变动；写者是 openxdr-agent 自己的排除（agent 升级只换二进制，不碰 unit）。inotify 兜底没有进程上下文，
+  重跑一键安装也会改写 unit，所以只定 medium。二进制 `/usr/local/bin` 不在 agent 默认文件监控目录里，没有文件规则
+- `win_openxdr_agent_task_stop`（high，T1562.001 / T1489）：计划任务「OpenXDR Agent」被 `schtasks /end|/delete|/change … /disable`、
+  `Stop-|Disable-|Unregister-ScheduledTask`，以及 `taskkill`、`Stop-Process` 指向 openxdr-agent
+
+语料在 `validation/openxdr_agent_tamper.yml`（含重启、查状态、查任务等良性对照）与 `validation/exact-rule-cases.json`。
+
+**自维持**：一键安装生成的 unit 带 `StartLimitIntervalSec=0`，被反复杀也一直拉起（已装主机重跑安装脚本才生效）；
+Windows 计划任务本来就有失败重启（999 次 / 1 分钟）与每分钟检查一次的触发器。
+
+**局限**：
+
+- SIGKILL（`kill -9`、`systemctl kill -s KILL`）收不到任何信号，没有停止告知，只剩命令规则与普通失联兜底
+- Windows 计划任务 `/end` 与 `taskkill /f` 是 TerminateProcess，同样来不及告知，靠规则与失联兜底；下一阶段改为标准 Windows 服务，
+  能区分服务停止与关机前通知
+- 停止告知是 agent 自报的，拿下主机的 root 可以伪造或不发；它只用于把失联往「更可疑」的方向区分，不用于豁免
+- 规则看不到的手法（改二进制、`chmod -x`、改 `/etc/openxdr/agent.env`、通过 API 直接 TerminateProcess）只能靠失联兜底
 
 ## 平台指令触发的告警（`server/internal/cmdorigin`）
 
@@ -322,7 +398,7 @@ go -C server test -tags integration -p 1 ./internal/intel ./internal/api -run 'T
   - 剩下的风险：同 uid 能 ptrace 会话里的进程（`kernel.yama.ptrace_scope=0` 时）就能借会话的身份执行；
     私钥被盗则攻击者就是「可信来源」——这正是下面高危例外要兜的
 - **高危例外仍进研判**：即使来自可信来源，规则属于凭据窃取（`credential-access` 战术、T1003）、指标清除（T1070，含清日志、清历史）、
-  削弱防御（`defense-impairment`、T1562）、破坏（`impact`、T1485/T1486/T1490）或是情报命中，告警照常进关联、研判与推送，
+  削弱防御（`defense-impairment`、T1562）、破坏（`impact`、T1485/T1486/T1490）、往 SSH 授权钥匙里追加钥匙（T1098.004，只收这一项持久化技术）或是情报命中，告警照常进关联、研判与推送，
   标成 `automation_watch`。**不按 severity 阈值**：运维脚本最常误中的反弹 shell 特征本身就是 critical，按阈值等于白登记；
   按行为类别划分则是运维自动化几乎不需要做、做了也值得人看一眼的事
 - 命中的告警带 `automation_id`、单独去重（不和同规则的真实命中合并），照常入库可查；不进关联与研判、不计入态势统计。
@@ -460,7 +536,7 @@ docker 的 HEALTHCHECK 是另一类已知自动化：dockerd 每隔几秒在容�
   只照常并入、计数，下次因别的证据重研判时一并带上；新规则、新资产（血缘或横向并进来的别的主机）照常算，同级不清推送标记。
   资产不明的告警认不出是不是同一台机器，照常算。高危例外规则（口径见下）仍按实体认：incident 里已有同资产同规则
   同实体（精确键）的告警才不算，换了实体要重新定性。
-  按实体认时，容器健康检查与开发机上人和脚本的命令千变万化，生产上（2026-11-01 ~ 11-03）一个 dynamicdefend-v2 的
+  按实体认时，容器健康检查与开发机上人和脚本的命令千变万化，生产上（2026-11-01 ~ 11-03）一个 app-server 的
   incident 三天并入 1600 多条告警、精确键新实体 370 个，几乎每个冷却期都重研判一次（共 96 次），全平台三天 305 次
   普通重研判、约 7900 万输入 token；改按（规则, 资产）后同一时段估算至多约 84 次。
   研判上下文按规则汇总全部告警条数与累计命中，明细只列前 50 条时也能看到同类重复了多少次。
@@ -475,8 +551,11 @@ docker 的 HEALTHCHECK 是另一类已知自动化：dockerd 每隔几秒在容�
 - **只做"新进程首次出现"一种**（包注释 `engine.go:1-6`）；外连侧的规律外联由下面的外联心跳检测负责
 - 基线表 `process_baselines`：`(asset_id, exe_path)` 唯一
   （`ent/schema/processbaseline.go:18-27`）
-- 扫描：只扫 class 1007 且有资产的事件，游标按 ts 推进每批 1000 条；
-  空表从现在开始，**不回放历史**（`engine.go:24-88`）
+- 扫描：只扫 class 1007 且有资产的事件，每轮从上一轮扫完的上界往回看 10 分钟、按 `(ts, id)` 翻页每批 1000 条，
+  同 ts 跨批不跳过；ts 早于游标但在回看窗口内迟到入库的事件照常处理，回看重读的组合已在基线里，不重复告警。
+  基线与告警同一事务提交，整轮成功才推进游标，写库失败下一轮重读。events 没有入库序列，
+  **晚到超过 10 分钟的仍会漏看**（只少报首次出现）。重启从基线最晚 first_seen 恢复；
+  空表从现在开始，**不回放历史**（`engine.go`）
 - 学习期 `UEBA_LEARNING_DAYS` 默认 7 天，按资产从**该资产基线最早
   first_seen** 起算——新资产、新部署、重启都先安静学习，无需额外状态
   就避开告警风暴（`engine.go:126-158`）
@@ -518,8 +597,8 @@ C2 心跳的样子是同一进程隔着差不多的时间反复连同一个公�
   | `query_events(keyword, hours, mode)` | 默认 indexed 搜索字段值（不保证纯 UUID/长哈希覆盖），查 UUID/哈希显式选 raw 搜索完整原文（返回正文仍会裁剪）；关键词转义 `% _ \`；hours 默认 24、超界回落；返回最近 15 条 |
   | `query_event_raw(event_id)` | 合法事件 UUID；本事件资产组内最近 168 小时热表单条记录，原文最多 4096 字节（含省略标记）；不能取消上限、扩大范围或读取端点文件/冷归档 |
   | `query_event_context(event_id, keyword)` | 以本事件关联主机的留存事件为锚点，只查同主机前后 15 分钟（限制在最近 168 小时热表）；最多 15 条，每条原文仍为 300 字节，精查使用返回的事件 ID。模型不能指定主机或扩大时间窗 |
-  | `collect_endpoint_evidence(asset_id, template)` | 只允许本事件关联、已纳管在线的 Linux 主机；固定认证 journal、当前进程快照、包管理日志和事件关联唯一容器 Web 日志模板，经 commandgate 只读校验、组权限、名单与必要的审计员评审；执行 5 秒、总预算 12 秒，输出合计 4096 字节；相同证据版本复用原指令，不重放未知结果 |
-  | `process_lineage(process_guid)` | GUID 必须合法 UUID；祖先上溯 10 层、子进程最多 10 条 |
+  | `collect_endpoint_evidence(asset_id, template)` | 只允许本事件关联、已纳管在线的 Linux 主机；固定认证 journal、当前进程快照、包管理日志和事件关联唯一容器 Web 日志模板，经 commandgate 只读校验、组权限、名单与必要的审计员评审；执行 15 秒、总预算 25 秒，输出合计 4096 字节；相同证据版本复用原指令，不重放未知结果 |
+  | `process_lineage(process_guid)` | GUID 必须合法 UUID；祖先上溯 10 层、子进程最多 10 条；祖先每级原文去掉与上一级重复的 `process.parent_process` 后 4096 字节内完整给出，仍超限才按 300 字节摘录并标 `raw_truncated` |
   | `host_alerts(asset_id, days)` | UUID 校验；days 默认 7、>90 回落；最多 20 条，并附最近采集状态快照 |
   | `process_baseline(asset_id, exe_path)` | UUID 与完整路径校验；按资产匹配 UEBA 规范/旧版路径，返回已有基线首次记录；未命中为未知 |
 - 历史结案参考仅使用有结案人、结案时间和非空独立备注的记录；排除系统结案、采纳 AI 研判/建议以及来源不完整的旧记录。
@@ -553,7 +632,7 @@ C2 心跳的样子是同一进程隔着差不多的时间反复连同一个公�
   每步都是带 LIMIT 的查询；容器代表按 `(id, ts)` 逐条探事件主键（LATERAL），明细的事件也按 `(id, ts)` 取，只碰一个分区
 - 新研判必须提交非空 `action_codes`，从服务端建议目录选择；不接受模型自写 `actions`。
   服务端拒绝未知、重复、对象参数及结论不匹配的代码，再生成原有 `actions` 字符串数组供展示和存档。
-  结案审核只允许 benign，响应审核和关联排查只允许 malicious；建议代码不执行命令，也不替代响应权限、审批与审计。
+  结案审核只允许 benign，响应审核和关联排查只允许 malicious，核实来源（`verify_source`）只允许 suspicious / malicious——来源与授权仍待核实就不是良性；建议代码不执行命令，也不替代响应权限、审批与审计。
   无效建议仅允许一次格式修正，仍无效则退避，不落结论也不触发 OnVerdict。旧存档仍按原格式读取。
 - verdict 格式：`{verdict: malicious|suspicious|benign, confidence 0-100,
   summary, kill_chain[], actions[]}`；解析容错取首个 `{` 到末个 `}`，
@@ -600,7 +679,12 @@ pve2 侦察 incident 首次研判等了 40 分钟；按新口径分别约 4 分�
 ### LLM 客户端
 
 OpenAI 兼容 chat completions；默认 `http://localhost:11434/v1`（Ollama），
-temperature 0.1，超时 `AI_TIMEOUT_SECONDS` 默认 120s
+temperature 0.1，超时 `AI_TIMEOUT_SECONDS` 默认 300s（2026-11-09 前是 120s，上下文变大、推理服务多人共用时常被客户端自己断开）。
+推理没在超时内跑完是**推理慢，不是研判失败**：模型照样能给出结论，只是还没跑完（开着思考的主研判一次常要生成上万 token）。
+这种情况研判记录记为中断（error_code `inference_timeout`），不计失败次数、不缩小上下文、不占新能力重研判的 3 次上限，
+1 分钟后用同样的上下文重试；控制台显示「推理未完成 / 推理较慢」。自部署模型推理慢时调大 `AI_TIMEOUT_SECONDS` 就是标准做法，
+不要为了躲超时砍研判的思考、输出长度或上下文。连不上推理服务才是失败（`inference_unreachable`，按失败退避），
+同样不占重研判上限。通知等结论有上限（`NOTIFY_TRIAGE_WAIT_MINUTES`，默认取 30 分钟与 2×`AI_TIMEOUT_SECONDS` 中较大的），推理一直慢也不会把告警压住
 （`llm.go:12-29,70-111`）。推理型模型的 `reasoning_content` 不影响解析，
 引擎只取 `content` 里的 JSON。结论必须包含有效的 verdict、0–100 的 confidence 和非空 summary；
 若 JSON 无效、字段不合规或 finish_reason 表示输出未完整结束，复用已有调查上下文，
@@ -612,7 +696,12 @@ temperature 0.1，超时 `AI_TIMEOUT_SECONDS` 默认 120s
 
 - 需人工复核的口径统一在 `server/internal/review`（`Needed`）：未研判、升级待重研判、恶意、高危可疑、响应决策或人工诱饵观察仍保留复核。已由服务端持久自治计划接管、且与当前证据和结论快照一致的良性和低危可疑事件静默；缺证由 AI 有界调查，预算耗尽后保留事实缺口、等待新证据或调查能力变化，不假结案。
 - `Incident.work` 保存负责人、阶段、证据版本、调查次数、模板与回执引用、唤醒条件及原因，`work_next_check_at` 驱动有界跟进队列。每个证据版本最多三次低优先级跟进，不改写 `evidence_at` 或重放未知指令；节点退出后复用已有研判租约接管。控制台展示实际计划，没有计划不显示已接管。
-- 静默不等于误报。缺证事件永不进入 `StaleBenign`。良性事件到期仅触发独立结案审计，不能靠时间到期或两个模型意见一致直接结案。`closurereview` 首批仅接受低风险、全部原始告警具备真实完整 agent 原文、服务端核验的只读平台指令来源链、当前报告与提案绑定正确且独立审计有正面证据的 benign；高危、恶意、缺证、未知处置和跨组材料均拒绝。结案为 `resolved_by=system`、`resolution_source=ai_review`，保留独立审计和终态 CAS；任何自动或采纳模型结论都不计作独立人工误报统计。 当前平台指令来源告警已在正常关联链路中排除，不进入 incident，因此这一正面来源分支只适用于历史或显式关联数据，不能宣称普通生产事件已具有自动误报结案能力。结束进程 effective 也不证明整起事件恢复，尚无完整恢复证明时不自动 closed，见 `server/internal/closurereview/README.md`。
+- 静默不等于误报。缺证事件永不进入 `StaleBenign`。良性事件到期仅触发独立结案审计，不能靠时间到期或两个模型意见一致直接结案。`closurereview` 每 5 分钟扫描已研判事件，按三条分支复核：
+  - **良性（无需提案）**：研判为 benign、处置分级为空或 observe、建议动作只含 monitor / preserve_evidence / review_closure；全部告警低于高危，不含情报命中、诱饵观测与平台合成检测（首次出现的新进程 `xdr:new-process` 除外），1–20 条且各自有完整原始事件；不涉及核心资产；研判之后没有新证据或新命中，最后一条告警之后安静满 1 小时；无人工接管或锁定。服务端把研判结论、告警与原始事件交给独立审计，审计必须为每个原始事件引用真实字段的完整原值来正面说明良性，服务端逐条比对；"未发现恶意"、常见进程、靶场猜测都不算证据。审计拒绝、出错或引用对不上一律保留事件，同一材料被拒后不重复调用模型。
+  - **平台只读提案**：带服务端核验的只读平台指令来源链与当前报告绑定的 Pi 结案提案，见 `server/internal/closurereview/README.md`。
+  - **已遏制**：见 [已遏制事件自动结案](contained-incident-closure.md)。
+
+  结案为 `resolved_by=system`、`resolution_source=ai_review`，保留独立审计和终态 CAS；任何自动或采纳模型结论都不计作独立人工误报统计。结束进程 effective 也不证明整起事件恢复，尚无完整恢复证明时不自动 closed。
 - 单个结案（`POST /api/incidents/{id}/status`）与批量结案（`POST /api/incidents/batch-status`）共用
   `resolutionOf`：结论与 AI 研判一致时理由可空（说明取研判摘要，记 `resolution_source=ai_verdict`），
   相反或没研判必须写；结案记结案人与时间、清掉 AI 结案建议、逐条写 `incident_status` 审计。
@@ -680,17 +769,20 @@ POST /api/commands → Hub.Issue 落 command 行并发往 agent 指令通道
 断线重连不自动重放任何旧指令，迟到回执仍可更新结果；指令流冒领防护 `verifyAgentID`；结果回写必须对上
 库里的 command_id（`hub.go:25-215`、`grpcsvc/commands.go:29-44`）。
 
-### 自动响应保险（`response/auto.go`）
+### 研判结论驱动的处置（`containment/verdict.go`）
 
-挂 `OnVerdict` 钩子，verdict=malicious 且 confidence ≥
-`AUTO_RESPONSE_MIN_CONFIDENCE`（默认 90）时触发：
+研判结论由自主响应引擎在它的单活循环里消费（不在研判钩子里直接下发），与快路径共用租约、熔断、
+处置等级与到期复核：
 
-1. `AUTO_RESPONSE_ENABLED=true` 才挂钩子，隔离真执行，仍受 `RESPONSE_ENABLED` 约束
-2. `AUTO_RESPONSE_EXEMPT` 主机名白名单绝不隔离，跳过也记审计
-3. 每次决策（含跳过）落审计
+1. 恶意且置信度 ≥ `AUTO_RESPONSE_MIN_CONFIDENCE`（默认 90）自动执行；`AUTO_RESPONSE_ENABLED=false` 时改为全部等批准
+2. 可疑或恶意且置信度 ≥ `RESPONSE_PROPOSE_MIN_CONFIDENCE`（默认 70）提出处置（状态 proposed），推送通知，
+   资产所在组的 admin 在「自主响应」页批准或驳回；`RESPONSE_PROPOSAL_TTL_HOURS`（默认 4）内不批即作废，绝不默认执行
+3. 处置对象只从告警触发事件里取，不由模型点名：容器里的隔离容器，否则结束触发进程；事件里的公网地址
+  （出站目的、入站与认证来源）在本机封锁，内网地址不封。都认不出时才隔离主机：实验等级自动，生产只提出，核心不隔离
+4. 依据的告警须 ≥ 3 级，排除平台指令、可信自动化来源、健康检查与诱饵观察；一条结论最多 10 个处置
+5. `AUTO_RESPONSE_EXEMPT` 里的主机达到自动门槛也只提出；自主响应总开关与范围（lab/all）照样约束自动执行
 
-同一 incident 同一资产只自动隔离一次（查 issued_by="auto" 的 isolate_host），
-重研判不重复隔离（`auto.go:28-104`）。
+2026-11-09 之前是 `response/auto.go`：显式开启后对事件涉及的所有主机隔离整机，生产上一直没开。
 
 ## 通知（`server/internal/notify`）
 
@@ -710,7 +802,8 @@ POST /api/commands → Hub.Issue 落 command 行并发往 agent 指令通道
 - 主机失联（`server/internal/liveness`）：agent 指令通道在线时每分钟刷新 `last_seen`；
   超过 `AGENT_SILENT_MINUTES`（默认 10）没有心跳推一次「N 台主机失联」，恢复推一次
   「N 台主机恢复」，同一次失联只推一次（`assets.silent_since`）。巡视器启动后先等满
-  该时长再判定，避免 server 重启期间把整片主机报成失联
+  该时长再判定，避免 server 重启期间把整片主机报成失联。最后一份快照带停止告知的，单独停 agent 推「N 台主机 agent 被停止」
+  并出告警，主机关机在失联通知里注明（见「agent 被停止与失联」）
 
 ## 数据保留（`server/internal/janitor`）
 
@@ -741,7 +834,7 @@ POST /api/commands → Hub.Issue 落 command 行并发往 agent 指令通道
   不阻断（`audit/audit.go:39-53`）。action 全清单：`login / login_failed /
   login_throttled / logout / incident_status / command_issued /
   suppression_created / suppression_deleted / intel_created /
-  intel_imported / intel_deleted / intel_feeds_updated / intel_feeds_synced / agent_config_set / user_created /
+  intel_imported / intel_deleted / intel_source_deleted / intel_feeds_updated / intel_feeds_synced / agent_config_set / user_created /
   user_deleted / password_reset / auto_response / auto_response_skipped /
   auto_response_failed`
 
@@ -780,22 +873,28 @@ POST /api/commands → Hub.Issue 落 command 行并发往 agent 指令通道
 | `RETENTION_DAYS` | `30`（0 不清） | 原始事件保留期 |
 | `RETENTION_INTERVAL_MINUTES` | `60` | 清理周期 |
 | `SYSLOG_ADDR` | 空（不启用） | syslog UDP+TCP 监听 |
+| `SYSLOG_TRUSTED_RELAYS` | 空 | 受信 syslog 转发器（逗号分隔 IP/CIDR），来自这些地址的报文按 hostname 归属，见 [日志接入](deployment.md#日志接入) |
 | `AI_MODEL` | 空（不启用） | 研判模型名 |
 | `AI_BASE_URL` | `http://localhost:11434/v1` | OpenAI 兼容端点 |
 | `AI_API_KEY` | 空 | Bearer key |
-| `AI_TIMEOUT_SECONDS` | `120` | LLM 超时 |
+| `AI_TIMEOUT_SECONDS` | `300` | LLM 单次请求超时（含读完回答）。自部署模型推理慢就调大（如 900），超时只是稍后重试、不算研判失败 |
+| `NOTIFY_TRIAGE_WAIT_MINUTES` | max(30, 2×`AI_TIMEOUT_SECONDS`/60) | 通知等研判结论最多多久，到点没结论照推 |
 | `AI_INTERVAL_SECONDS` | `30` | 研判批次周期 |
 | `AI_RETRIAGE_COOLDOWN_MINUTES` | `30` | 已研判 incident 又并入普通新证据时，距上次研判至少隔多久才重研判；升级类不等 |
 | `RESPONSE_ENABLED` | `false` | 响应处置总开关 |
 | `ISOLATION_ALLOW` | 空（隔离将被 agent 拒绝） | 隔离放行地址，逗号分隔 |
-| `AUTO_RESPONSE_ENABLED` | `false` | 自动响应钩子，开启即真实隔离（依赖 RESPONSE_ENABLED） |
-| `AUTO_RESPONSE_MIN_CONFIDENCE` | `90` | 自动隔离置信度门槛 |
-| `AUTO_RESPONSE_EXEMPT` | 空 | 自动隔离主机白名单 |
+| `AUTO_RESPONSE_ENABLED` | `true` | 恶意且高置信度的研判结论自动处置；`false` 改为全部等批准（依赖 RESPONSE_ENABLED 与自主响应开关） |
+| `AUTO_RESPONSE_MIN_CONFIDENCE` | `90` | 自动处置的置信度门槛 |
+| `RESPONSE_PROPOSE_MIN_CONFIDENCE` | `70` | 提出处置等批准的置信度门槛 |
+| `RESPONSE_PROPOSAL_TTL_HOURS` | `4` | 待审批处置的有效期 |
+| `AUTO_RESPONSE_EXEMPT` | 空 | 逗号分隔的主机名：只提出、不自动处置 |
 | `WEBHOOK_URL` | 空（不启用） | 通知地址 |
 | `WEBHOOK_FORMAT` | `generic` | generic / dingtalk / feishu / wecom |
 | `WEBHOOK_INTERVAL_SECONDS` | `30` | 通知扫描周期 |
 | `WEBHOOK_LINK_BASE` | 空 | 控制台链接前缀 |
 | `WEBHOOK_MIN_SEVERITY` | `0`（全推） | 通知最低严重度（1 信息 ~ 5 严重） |
+| `ATTEMPT_QUIET_HOURS` | `6` | 外部认证失败未得手自动结案静默期（小时），`0` 关闭 |
+| `ATTEMPT_CHECK_SECONDS` | `120` | 认证尝试结果核验与重开扫描周期（秒） |
 
 采集端环境变量见 [collection.md](collection.md)（agent 与 sensor 各一张表）。
 
@@ -805,6 +904,9 @@ POST /api/commands → Hub.Issue 落 command 行并发往 agent 指令通道
 `raw_truncated`；`query_event_raw` 只扩展单条正文预算，不扩大资产组与最近 168 小时时间窗。血缘另带 `missing_ancestor` 和祖先/子进程截断标记。
 查询错误返回 `status=error`，不能当成“没有记录”。未发现只说明在已采集、
 仍保留的数据及查询范围内未发现，不证明客户端无行为，也不证明外部入口没有请求。
+权威事实（管理员或平台录入的钥匙、通道、资产角色、决定、已授权变更）与覆盖告警登录身份的运维意图另起一节注入，
+研判引用时写编号（`F-…` / `I-…`），结案审计员的材料里也带同一节；意图要公钥指纹、来源地址、主机、时间四项都对上，
+只解释与登记用途类别一致的行为，高危类别不因意图视为授权，事后补登的只作参考，登记说明不进模型（见 [自治总控设计](autonomy-controller-design.md)）。
 AI 长期记忆明确标记为未经人工核实的线索，不允许当作人工确认或良性证明；
 人工记录也只在它实际确认的主机、时间及行为范围内有效。
 这些约束与回归用于减少不受证据支持的判断，不代表模型准确率保证。
@@ -818,7 +920,7 @@ AI 长期记忆明确标记为未经人工核实的线索，不允许当作人�
 `ready_at` 是可排队时刻，扣除了普通新证据冷却和已知失败退避；旧版重开事件缺少
 准确时刻时为空。历史尝试不补造，失败率统计须明确起算版本与观测窗口。
 
-调查工具单次最多 15 秒，超时作为查询失败返回而非无匹配；执行记录的 `tool_details`
+调查工具单次最多 15 秒（端点取证 30 秒），超时作为查询失败返回而非无匹配；执行记录的 `tool_details`
 按调用顺序记录工具名、耗时、失败标记，以及检索/告警工具的返回条数与截断状态。
 不保存查询参数或工具返回原文。旧记录无工具明细时不回填。
 
