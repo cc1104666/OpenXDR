@@ -573,6 +573,7 @@ var (
 		{Name: "ended_at", Type: field.TypeTime, Nullable: true},
 		{Name: "lifted_by", Type: field.TypeString, Nullable: true},
 		{Name: "decided_by", Type: field.TypeString, Nullable: true},
+		{Name: "approved_at", Type: field.TypeTime, Nullable: true},
 		{Name: "reviews", Type: field.TypeInt, Default: 0},
 	}
 	// ContainmentsTable holds the schema information for the "containments" table.

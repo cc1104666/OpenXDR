@@ -49,6 +49,7 @@ func (Containment) Fields() []ent.Field {
 		field.String("lifted_by").Optional().Nillable(),
 		// 批准或驳回待审批处置的人
 		field.String("decided_by").Optional().Nillable(),
+		field.Time("approved_at").Optional().Nillable(),
 		// 到期时 AI 复核后续期的次数（见 containment.review）
 		field.Int("reviews").Default(0),
 	}

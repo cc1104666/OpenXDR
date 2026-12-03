@@ -164,6 +164,12 @@ func main() {
 	defer ipDB.Close()
 
 	hub := response.NewHub(client, os.Getenv("RESPONSE_ENABLED") == "true")
+	managementNetworks, err := response.ParseManagementNetworks(os.Getenv("SSH_MANAGEMENT_NETWORKS"))
+	if err != nil {
+		slog.Error("SSH 管理通道保护配置无效", "err", err)
+		os.Exit(1)
+	}
+	hub.ManagementNetworks = managementNetworks
 	hub.Signer = commandSigner(hub.Enabled)
 	allowlist := isolationAllowlist()
 	triageEngine := startTriage(ctx, db, client, rules, llmFor)
@@ -650,14 +656,15 @@ func startContainment(ctx context.Context, db *sql.DB, client *ent.Client, hub *
 			Auto:              os.Getenv("AUTO_RESPONSE_ENABLED") != "false",
 			AutoConfidence:    getenvInt("AUTO_RESPONSE_MIN_CONFIDENCE", 90),
 			ProposeConfidence: getenvInt("RESPONSE_PROPOSE_MIN_CONFIDENCE", 70),
-			ProposalTTL:       time.Duration(getenvInt("RESPONSE_PROPOSAL_TTL_HOURS", 4)) * time.Hour,
+			ProposalTTL:       time.Duration(getenvInt("RESPONSE_PROPOSAL_TTL_HOURS", 1)) * time.Hour,
 			Exempt:            hostSet(os.Getenv("AUTO_RESPONSE_EXEMPT")),
 		},
 		Notify: notify,
 		// SSO 账号停用：配了 Authentik 处置令牌才有；AUTHENTIK_PROTECTED 里的账号与超级管理员、服务账号永远不停用
 		SSO: authentikAccounts(),
 		// 边界网关：公网地址的封锁在这些主机上一并执行（逗号分隔的主机名，不配就不启用）
-		EdgeHosts: strings.FieldsFunc(os.Getenv("CONTAINMENT_EDGE_HOSTS"), func(r rune) bool { return r == ',' || r == ' ' }),
+		RequireBlockApproval: true,
+		EdgeHosts:            strings.FieldsFunc(os.Getenv("CONTAINMENT_EDGE_HOSTS"), func(r rune) bool { return r == ',' || r == ' ' }),
 	}
 	go cluster.RunLeader(ctx, db, "containment", engine.Run)
 	return engine, store

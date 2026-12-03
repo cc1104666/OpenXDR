@@ -285,6 +285,10 @@ func title(inc *ent.Incident) string {
 
 // propose 记一条待审批处置。同一个键已有在途处置、这条证据已经决定过、或人工解除晚于证据的，不再提出
 func (e *Engine) propose(ctx context.Context, al *ent.Alert, a action, last time.Time) (bool, error) {
+	return e.proposeAction(ctx, al, nil, a, last, SignalVerdict)
+}
+
+func (e *Engine) proposeAction(ctx context.Context, al *ent.Alert, source *ent.Asset, a action, last time.Time, signal string) (bool, error) {
 	if a.skip != "" {
 		return false, nil
 	}
@@ -293,6 +297,7 @@ func (e *Engine) propose(ctx context.Context, al *ent.Alert, a action, last time
 		entcontainment.StateIn(entcontainment.StateProposed, entcontainment.StatePending, entcontainment.StateActive),
 		entcontainment.AlertIDEQ(al.ID),
 		entcontainment.And(entcontainment.StateEQ(entcontainment.StateLifted), entcontainment.EndedAtGTE(last)),
+		entcontainment.And(entcontainment.StateEQ(entcontainment.StateDeclined), entcontainment.EndedAtGTE(last)),
 	}
 	if a.kind == "kill_process" {
 		preds = append(preds, entcontainment.StateIn(entcontainment.StateExecuted, entcontainment.StateFailed))
@@ -301,13 +306,16 @@ func (e *Engine) propose(ctx context.Context, al *ent.Alert, a action, last time
 	if err != nil || decided {
 		return false, err
 	}
-	err = e.DB.Containment.Create().SetID(initialContainmentID(al.ID, key)).SetCreatedAt(e.now()).
+	create := e.DB.Containment.Create().SetID(initialContainmentID(al.ID, key)).SetCreatedAt(e.now()).
 		SetAssetID(a.asset.ID).SetNillableGroupID(a.asset.GroupID).
 		SetKind(a.kind).SetTarget(a.target).SetPid(a.pid).SetKey(key).
-		SetSignal(SignalVerdict).SetAlertID(al.ID).SetNillableIncidentID(al.IncidentID).
+		SetSignal(signal).SetAlertID(al.ID).SetNillableIncidentID(al.IncidentID).
 		SetRole(entcontainment.Role(a.role)).SetState(entcontainment.StateProposed).
-		SetReason(a.why).SetExpiresAt(e.now().Add(e.Verdicts.ProposalTTL)).
-		Exec(ctx)
+		SetReason(a.why).SetExpiresAt(e.now().Add(e.Verdicts.ProposalTTL))
+	if source != nil {
+		create.SetSourceAssetID(source.ID)
+	}
+	err = create.Exec(ctx)
 	if ent.IsConstraintError(err) {
 		return false, nil
 	}
@@ -345,6 +353,9 @@ func (e *Engine) Approve(ctx context.Context, c *ent.Containment, actor string) 
 	if err != nil {
 		return nil, err
 	}
+	if (host.GroupID == nil) != (c.GroupID == nil) || (host.GroupID != nil && *host.GroupID != *c.GroupID) {
+		return nil, ErrNotProposed
+	}
 	al, err := e.DB.Alert.Get(ctx, c.AlertID)
 	if err != nil {
 		return nil, err
@@ -355,6 +366,7 @@ func (e *Engine) Approve(ctx context.Context, c *ent.Containment, actor string) 
 	if err != nil {
 		return nil, err
 	}
+	req.CheckGroup, req.ExpectedGroupID, req.IssuedBy = true, c.GroupID, actor
 	end := func(state entcontainment.State, reason string) (*ent.Containment, error) {
 		n, err := e.DB.Containment.Update().Where(entcontainment.IDEQ(c.ID), entcontainment.StateEQ(entcontainment.StateProposed)).
 			SetState(state).SetReason(reason).SetDecidedBy(actor).ClearExpiresAt().Save(ctx)
@@ -389,8 +401,9 @@ func (e *Engine) Approve(ctx context.Context, c *ent.Containment, actor string) 
 			finished, err = end(entcontainment.StateHeld, a.why+"；"+held)
 			return err
 		}
-		upd := e.DB.Containment.Update().Where(entcontainment.IDEQ(c.ID), entcontainment.StateEQ(entcontainment.StateProposed)).
-			SetState(entcontainment.StatePending).SetCommandID(cmdID).SetReason(a.why).SetDecidedBy(actor)
+		upd := e.DB.Containment.Update().Where(entcontainment.IDEQ(c.ID), entcontainment.StateEQ(entcontainment.StateProposed),
+			entcontainment.ExpiresAtGT(e.now())).
+			SetState(entcontainment.StatePending).SetCommandID(cmdID).SetReason(a.why).SetDecidedBy(actor).SetApprovedAt(e.now())
 		// 租约就设到期、否则清掉审批期限；同一 update 里 Clear 再 Set 会让 PG 报重复赋值
 		if _, lease := leases[a.kind]; lease {
 			upd.SetExpiresAt(e.now().Add(e.TTL))
@@ -414,6 +427,9 @@ func (e *Engine) Approve(ctx context.Context, c *ent.Containment, actor string) 
 	}
 	if err := e.dispatch(ctx, pending, a, req, c.AlertID); err != nil {
 		return nil, err
+	}
+	if e.RequireBlockApproval {
+		return e.DB.Containment.Get(ctx, c.ID)
 	}
 	// 批准的是公网封锁就连同边界一起；边界那条按快路径同一流程自动执行
 	edge, err := e.edgeActions(ctx, a)

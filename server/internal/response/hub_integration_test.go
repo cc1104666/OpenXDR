@@ -210,7 +210,11 @@ func TestAllActionsUnknownDelivery(t *testing.T) {
 			if kind == "exec" {
 				issue = h.IssueExec
 			}
-			cmd, err := issue(ctx, Request{AssetID: a.ID, Kind: kind, Cmd: &line, Target: `C:\tmp\evil.exe`})
+			target := `C:\tmp\evil.exe`
+			if kind == "block_network" {
+				target = "192.0.2.10"
+			}
+			cmd, err := issue(ctx, Request{AssetID: a.ID, Kind: kind, Cmd: &line, Target: target})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -512,13 +512,14 @@ server 全部通过环境变量配置，均有默认值：
 | `INTEL_FEED_INTERVAL_HOURS` | `6` | 情报订阅同步周期（小时），订阅条目有效期为它的 8 倍 |
 | `RESPONSE_ENABLED` | `false` | 是否允许下发响应指令；开启后人工处置、Pi 命令、定时任务与自动响应下发的指令都会真执行 |
 | `ISOLATION_ALLOW` | 空 | 隔离主机时放行的地址，必须包含 server 的 gRPC 端点 |
+| `SSH_MANAGEMENT_NETWORKS` | 空 | SSH 管理来源的 IP 或 CIDR，逗号分隔。封禁目标与管理网段重叠时拒绝下发；配置后仅接受明确的 IP 或 CIDR。多节点使用同一配置 |
 | `COMMAND_SIGNING_KEY_FILE` | 空 | 响应指令签名私钥（PKCS#8 PEM Ed25519，`gencerts` 生成）。开启 `RESPONSE_ENABLED` 时必须配置，否则启动失败；未开启时配了也会下发公钥，让 agent 提前固定 |
 | `AUTO_RESPONSE_ENABLED` | `true` | AI 研判恶意且高置信度时按证据自动执行最小处置；`false` 改为全部等组管理员批准（依赖 `RESPONSE_ENABLED` 与自主响应开关，见 detection.md） |
 | `AUTO_RESPONSE_MIN_CONFIDENCE` | `90` | 自动处置的置信度门槛 |
 | `RESPONSE_PROPOSE_MIN_CONFIDENCE` | `70` | 可疑结论提出处置等批准的置信度门槛 |
-| `RESPONSE_PROPOSAL_TTL_HOURS` | `4` | 待审批处置的有效期，过期作废 |
+| `RESPONSE_PROPOSAL_TTL_HOURS` | `1` | 待审批处置的有效期，过期作废。自主响应识别出的封禁目标由资产所属组管理员批准，批准后开始计算租约 |
 | `AUTO_RESPONSE_EXEMPT` | 空 | 逗号分隔的主机名：只提出处置、不自动执行 |
-| `CONTAINMENT_ENABLED` | 空（控制台决定，默认关） | 自主响应：内网横向喷洒、爆破得手、高级别情报命中等确定性信号命中后，按角色与处置等级直接遏制（隔离实验等级的来源、封锁来源、锁定被攻破的账号、结束恶意进程、隔离恶意文件），不等研判与人工。依赖 `RESPONSE_ENABLED`，见 [自主响应设计](autonomous-response-design.md)。平时在「自主响应」页由全局 admin 开关，各节点 5 秒内生效、记审计；设了这个变量（`true` / `false`）就是锁定值，控制台只读。关闭只停新处置，已生效的照常按租约到期复核或解除 |
+| `CONTAINMENT_ENABLED` | 空（控制台决定，默认关） | 自主响应：规则识别的封禁目标进入待审批；其他处置按角色与处置等级执行。依赖 `RESPONSE_ENABLED`，见 [自主响应设计](autonomous-response-design.md)。平时在「自主响应」页由全局 admin 开关，各节点 5 秒内生效、记审计；设了这个变量（`true` / `false`）就是锁定值，控制台只读。关闭只停新处置，已生效的照常按租约到期复核或解除 |
 | `CONTAINMENT_SCOPE` | 空（控制台决定，默认 `lab`） | `lab` 只处置涉及实验等级主机的攻击（上线初期），`all` 不限；同样可在「自主响应」页改，设了即锁定 |
 | `CONTAINMENT_EDGE_HOSTS` | 空（不启用） | 边界网关的主机名，逗号分隔（如 `gateway`）：自主响应封锁公网地址时，在这些主机上一并封锁。网关须装 agent，建议处置等级设为核心 |
 | `AUTHENTIK_URL` | 空 | Authentik 实例根地址（HTTPS），与下面的处置令牌一起配才启用 SSO 接入 |

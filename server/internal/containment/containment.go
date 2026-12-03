@@ -63,8 +63,9 @@ type Engine struct {
 	// 租约到期时复核用的模型；未配置时到期直接解除
 	LLM *triage.LLM
 	// 慢路径：研判结论驱动的处置门槛（见 verdict.go）；Notify 推送待审批处置，nil 不推
-	Verdicts VerdictPolicy
-	Notify   func(ctx context.Context, title, text, path string) error
+	Verdicts             VerdictPolicy
+	RequireBlockApproval bool
+	Notify               func(ctx context.Context, title, text, path string) error
 	// SSO 账号的停用与恢复（Authentik），nil 时不停用 SSO 账号
 	SSO SSOAccounts
 	// 边界网关的主机名（CONTAINMENT_EDGE_HOSTS）：公网地址的封锁在这些主机上一并执行，见 edge.go
@@ -619,6 +620,15 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 		return err
 	}
 	for _, active := range inFlight {
+		if a.kind == "block_network" {
+			_, skip, err := e.request(ctx, a, uuid.Nil, al.IncidentID, al.Ts)
+			if err != nil {
+				return err
+			}
+			if skip != "" || active.DecidedBy != nil {
+				continue
+			}
+		}
 		if _, lease := leases[a.kind]; lease && active.LiftCommandID == nil && (active.ExpiresAt == nil || expires.After(*active.ExpiresAt)) {
 			if err := active.Update().SetExpiresAt(expires).Exec(ctx); err != nil {
 				return err
@@ -642,15 +652,6 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 		return err
 	}
 
-	if a.kind == "block_network" && a.skip == "" {
-		ref, err := e.managedChannel(ctx, a.asset, a.target)
-		if err != nil {
-			return err
-		}
-		if ref != "" {
-			a.skip = "封锁目标 " + a.target + " 是已登记的管理通道（" + ref + "），不封锁，只告警"
-		}
-	}
 	containmentID := initialContainmentID(al.ID, key)
 	create := e.DB.Containment.Create().SetID(containmentID).SetCreatedAt(e.now()).
 		SetAssetID(a.asset.ID).SetNillableGroupID(a.asset.GroupID).
@@ -679,6 +680,10 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 			return err
 		}
 		return nil
+	}
+	if a.kind == "block_network" && e.RequireBlockApproval {
+		_, err := e.proposeAction(ctx, al, source, a, last, al.RuleID)
+		return err
 	}
 	// 在熔断锁内完成配额检查与 pending 预占，再在锁外下发指令：若落库失败绝不调用 Hub.Issue，
 	// 若下发后进程中断，原记录已绑定 cmdID 且处于 pending，不会重放新建指令。
@@ -746,7 +751,20 @@ func (e *Engine) request(ctx context.Context, a action, cmdID uuid.UUID, inciden
 			return req, "", err
 		}
 		req.ProcessGUID, req.PID = &guid, a.pid
-	case "block_network", "quarantine_file", "disable_account", "isolate_container":
+	case "block_network":
+		ref, err := e.managedChannel(ctx, a.asset, a.target)
+		if err != nil {
+			return req, "", err
+		}
+		if ref != "" {
+			return req, "封锁目标 " + a.target + " 是已登记的管理通道（" + ref + "），不封锁，只告警", nil
+		}
+		target, err := e.Hub.NormalizeBlockTarget(a.target, e.AllowEndpoints)
+		if err != nil {
+			return req, "目标不能处置：" + err.Error(), nil
+		}
+		req.Target = target
+	case "quarantine_file", "disable_account", "isolate_container":
 		target, err := response.NormalizeTarget(a.kind, a.target, response.ProtectedAddrs(e.AllowEndpoints))
 		if err != nil {
 			return req, "目标不能处置：" + err.Error(), nil
@@ -837,7 +855,7 @@ ORDER BY e.ts DESC LIMIT 1`, asset, guid, since.Add(-time.Minute), e.now(), strc
 // 否则几台没装 agent 的受害主机就能把熔断顶满
 func (e *Engine) fuse(ctx context.Context, a action) (string, error) {
 	executed, err := e.DB.Containment.Query().
-		Where(entcontainment.CreatedAtGTE(e.now().Add(-time.Hour)),
+		Where(dispatchedSince(e.now().Add(-time.Hour)),
 			entcontainment.StateIn(entcontainment.StatePending, entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted)).
 		Count(ctx)
 	if err != nil {
@@ -922,6 +940,8 @@ func (e *Engine) expire(ctx context.Context) error {
 			switch {
 			case now.Sub(c.CreatedAt) >= maxLease:
 				reason = appendReasonOnce(reason, "已到最长期限 7 天，不再复核，解除")
+			case c.Kind == "block_network" && c.DecidedBy != nil:
+				reason = appendReasonOnce(reason, "人工批准的封禁到期解除")
 			case e.LLM != nil && e.LLM.Enabled():
 				v := e.review(ctx, c)
 				if !v.lift {

@@ -55,6 +55,8 @@ const (
 	FieldLiftedBy = "lifted_by"
 	// FieldDecidedBy holds the string denoting the decided_by field in the database.
 	FieldDecidedBy = "decided_by"
+	// FieldApprovedAt holds the string denoting the approved_at field in the database.
+	FieldApprovedAt = "approved_at"
 	// FieldReviews holds the string denoting the reviews field in the database.
 	FieldReviews = "reviews"
 	// Table holds the table name of the containment in the database.
@@ -84,6 +86,7 @@ var Columns = []string{
 	FieldEndedAt,
 	FieldLiftedBy,
 	FieldDecidedBy,
+	FieldApprovedAt,
 	FieldReviews,
 }
 
@@ -270,6 +273,11 @@ func ByLiftedBy(opts ...sql.OrderTermOption) OrderOption {
 // ByDecidedBy orders the results by the decided_by field.
 func ByDecidedBy(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldDecidedBy, opts...).ToFunc()
+}
+
+// ByApprovedAt orders the results by the approved_at field.
+func ByApprovedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldApprovedAt, opts...).ToFunc()
 }
 
 // ByReviews orders the results by the reviews field.

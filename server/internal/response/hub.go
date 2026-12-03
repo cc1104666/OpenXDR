@@ -41,9 +41,10 @@ var errConnGone = errors.New("agent 指令连接已失效")
 var ErrReceiptRejected = errors.New("指令不存在或不属于当前 agent")
 
 type Hub struct {
-	DB      *ent.Client
-	Enabled bool
-	Router  Router
+	DB                 *ent.Client
+	Enabled            bool
+	Router             Router
+	ManagementNetworks ManagementNetworks
 	// Signer 指令签名私钥。NewHub 启用时先放一把进程内临时密钥，只够单进程测试；
 	// main 一律换成 COMMAND_SIGNING_KEY_FILE 里的持久密钥，多节点必须是同一把
 	Signer ed25519.PrivateKey
@@ -191,6 +192,15 @@ func (h *Hub) issue(ctx context.Context, req Request) (*ent.Command, error) {
 	if a.AgentID == nil {
 		return nil, fmt.Errorf("该资产没有 agent，无法下发指令")
 	}
+	if req.CheckGroup && ((a.GroupID == nil) != (req.ExpectedGroupID == nil) || (a.GroupID != nil && *a.GroupID != *req.ExpectedGroupID)) {
+		return nil, errors.New("资产分组已变更，请重新核对处置")
+	}
+	if req.Kind == "block_network" {
+		req.Target, err = h.NormalizeBlockTarget(req.Target, req.AllowEndpoints)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if req.Kind == "block_execution" || req.Kind == "unblock_execution" {
 		os := ""
 		if a.Os != nil {
@@ -277,6 +287,8 @@ func (h *Hub) enqueue(agentID uuid.UUID, expected chan *pb.Command, cmd *pb.Comm
 }
 
 type Request struct {
+	CheckGroup      bool
+	ExpectedGroupID *uuid.UUID
 	// CommandID 内部调用方（如 containment）预留的确定性指令 ID；非零时以该 ID 幂等建单，
 	// 若库里已有同 ID 且完整动作身份一致的指令则直接返回已有记录，绝不重复签名或重复投递。
 	CommandID   uuid.UUID `json:"-"`

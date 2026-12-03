@@ -16,7 +16,7 @@ import { IncidentGraph } from '../components/IncidentGraph'
 import { neighbors, type QueueItem } from '../components/incidentQueue'
 import { LoadError } from '../components/LoadError'
 import { Page, useWideTable } from '../components/Page'
-import { ResponsePanel } from '../components/ResponsePanel'
+import { ResponsePanel, type SourceIPCandidate } from '../components/ResponsePanel'
 import { ResolveModal } from '../components/ResolveModal'
 import { agreesWithAI, verdictStatus } from '../components/verdict'
 import { SuppressModal } from '../components/SuppressModal'
@@ -31,6 +31,30 @@ function evidence(raw: unknown): string {
   const r = (raw ?? {}) as Record<string, any>
   const dst = r.dst_endpoint?.ip ? `→ ${r.dst_endpoint.ip}${r.dst_endpoint.port ? ':' + r.dst_endpoint.port : ''}` : ''
   return r.process?.cmd_line || r.file?.path || dst || r.message || ''
+}
+
+function sourceIPCandidates(alerts: AlertRow[]): SourceIPCandidate[] {
+  const byIP = new Map<string, SourceIPCandidate>()
+  const add = (value: unknown, reason: string) => {
+    if (typeof value !== 'string') return
+    const ip = value.trim().replace(/^::ffff:/i, '')
+    const ipv4 = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(ip)
+    const ipv6 = ip.includes(':') && /^[0-9a-f:]+$/i.test(ip)
+    if (!ipv4 && !ipv6) return
+    const current = byIP.get(ip)
+    if (current) current.count++
+    else byIP.set(ip, { ip, evidence: reason, count: 1 })
+  }
+  for (const alert of alerts) {
+    const raw = (alert.event ?? {}) as Record<string, any>
+    const loginIP = raw.login_session?.src_ip
+    if (loginIP) add(loginIP, alert.ruleTitle ?? alert.ruleId)
+    const direction = raw.connection_info?.direction
+    if (direction === 'inbound') add(raw.src_endpoint?.ip, alert.ruleTitle ?? alert.ruleId)
+    // Suricata EVE alerts explicitly name the network source in src_ip.
+    if (raw.event_type === 'alert') add(raw.src_ip, alert.ruleTitle ?? alert.ruleId)
+  }
+  return [...byIP.values()].sort((a, b) => b.count - a.count || a.ip.localeCompare(b.ip)).slice(0, 10)
 }
 
 // 告警按时间排开：每条带级别、规则与关键证据，读起来就是一条攻击经过
@@ -259,7 +283,7 @@ export function IncidentDetailPage() {
           <Space orientation="vertical" size={20} style={{ width: '100%' }}>
             {queue.total > 1 && queue.index >= 0 && <QueueCard items={queue.items} index={queue.index} />}
             {!done && inc.work && <IncidentWorkCard work={inc.work} nextCheckAt={inc.workNextCheckAt} />}
-            <ResponsePanel incidentId={inc.id} assetId={inc.assetId} canAct={canAct} />
+            <ResponsePanel incidentId={inc.id} assetId={inc.assetId} canAct={canAct} sourceIPs={sourceIPCandidates(inc.alerts)} />
             <ExternalTickets incidentId={inc.id} />
             <Card title={t('basicInfo')}>
               <Descriptions column={1} size="small">

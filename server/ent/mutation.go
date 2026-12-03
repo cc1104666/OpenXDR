@@ -17266,6 +17266,7 @@ type ContainmentMutation struct {
 	ended_at        *time.Time
 	lifted_by       *string
 	decided_by      *string
+	approved_at     *time.Time
 	reviews         *int
 	addreviews      *int
 	clearedFields   map[string]struct{}
@@ -18248,6 +18249,55 @@ func (m *ContainmentMutation) ResetDecidedBy() {
 	delete(m.clearedFields, containment.FieldDecidedBy)
 }
 
+// SetApprovedAt sets the "approved_at" field.
+func (m *ContainmentMutation) SetApprovedAt(t time.Time) {
+	m.approved_at = &t
+}
+
+// ApprovedAt returns the value of the "approved_at" field in the mutation.
+func (m *ContainmentMutation) ApprovedAt() (r time.Time, exists bool) {
+	v := m.approved_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldApprovedAt returns the old "approved_at" field's value of the Containment entity.
+// If the Containment object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ContainmentMutation) OldApprovedAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldApprovedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldApprovedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldApprovedAt: %w", err)
+	}
+	return oldValue.ApprovedAt, nil
+}
+
+// ClearApprovedAt clears the value of the "approved_at" field.
+func (m *ContainmentMutation) ClearApprovedAt() {
+	m.approved_at = nil
+	m.clearedFields[containment.FieldApprovedAt] = struct{}{}
+}
+
+// ApprovedAtCleared returns if the "approved_at" field was cleared in this mutation.
+func (m *ContainmentMutation) ApprovedAtCleared() bool {
+	_, ok := m.clearedFields[containment.FieldApprovedAt]
+	return ok
+}
+
+// ResetApprovedAt resets all changes to the "approved_at" field.
+func (m *ContainmentMutation) ResetApprovedAt() {
+	m.approved_at = nil
+	delete(m.clearedFields, containment.FieldApprovedAt)
+}
+
 // SetReviews sets the "reviews" field.
 func (m *ContainmentMutation) SetReviews(i int) {
 	m.reviews = &i
@@ -18338,7 +18388,7 @@ func (m *ContainmentMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ContainmentMutation) Fields() []string {
-	fields := make([]string, 0, 21)
+	fields := make([]string, 0, 22)
 	if m.created_at != nil {
 		fields = append(fields, containment.FieldCreatedAt)
 	}
@@ -18399,6 +18449,9 @@ func (m *ContainmentMutation) Fields() []string {
 	if m.decided_by != nil {
 		fields = append(fields, containment.FieldDecidedBy)
 	}
+	if m.approved_at != nil {
+		fields = append(fields, containment.FieldApprovedAt)
+	}
 	if m.reviews != nil {
 		fields = append(fields, containment.FieldReviews)
 	}
@@ -18450,6 +18503,8 @@ func (m *ContainmentMutation) Field(name string) (ent.Value, bool) {
 		return m.LiftedBy()
 	case containment.FieldDecidedBy:
 		return m.DecidedBy()
+	case containment.FieldApprovedAt:
+		return m.ApprovedAt()
 	case containment.FieldReviews:
 		return m.Reviews()
 	}
@@ -18501,6 +18556,8 @@ func (m *ContainmentMutation) OldField(ctx context.Context, name string) (ent.Va
 		return m.OldLiftedBy(ctx)
 	case containment.FieldDecidedBy:
 		return m.OldDecidedBy(ctx)
+	case containment.FieldApprovedAt:
+		return m.OldApprovedAt(ctx)
 	case containment.FieldReviews:
 		return m.OldReviews(ctx)
 	}
@@ -18652,6 +18709,13 @@ func (m *ContainmentMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetDecidedBy(v)
 		return nil
+	case containment.FieldApprovedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetApprovedAt(v)
+		return nil
 	case containment.FieldReviews:
 		v, ok := value.(int)
 		if !ok {
@@ -18746,6 +18810,9 @@ func (m *ContainmentMutation) ClearedFields() []string {
 	if m.FieldCleared(containment.FieldDecidedBy) {
 		fields = append(fields, containment.FieldDecidedBy)
 	}
+	if m.FieldCleared(containment.FieldApprovedAt) {
+		fields = append(fields, containment.FieldApprovedAt)
+	}
 	return fields
 }
 
@@ -18789,6 +18856,9 @@ func (m *ContainmentMutation) ClearField(name string) error {
 		return nil
 	case containment.FieldDecidedBy:
 		m.ClearDecidedBy()
+		return nil
+	case containment.FieldApprovedAt:
+		m.ClearApprovedAt()
 		return nil
 	}
 	return fmt.Errorf("unknown Containment nullable field %s", name)
@@ -18857,6 +18927,9 @@ func (m *ContainmentMutation) ResetField(name string) error {
 		return nil
 	case containment.FieldDecidedBy:
 		m.ResetDecidedBy()
+		return nil
+	case containment.FieldApprovedAt:
+		m.ResetApprovedAt()
 		return nil
 	case containment.FieldReviews:
 		m.ResetReviews()

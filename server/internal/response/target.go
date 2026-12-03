@@ -49,6 +49,13 @@ func NormalizeTarget(kind, target string, protected []netip.Addr) (string, error
 		if kind == "unblock_network" || !prefix.IsValid() {
 			return target, nil // 域名在 agent 上解析，解析出的地址由 agent 自保检查
 		}
+		prefix = unmapPrefix(prefix)
+		if prefix.Overlaps(netip.MustParsePrefix("::ffff:0:0/96")) {
+			return "", fmt.Errorf("%s 跨越 IPv4 映射地址范围，不能封锁", target)
+		}
+		if prefix.Addr().Zone() != "" {
+			return "", fmt.Errorf("%s 不能封锁", target)
+		}
 		if min := map[bool]int{true: minPrefixV4, false: minPrefixV6}[prefix.Addr().Is4()]; prefix.Bits() < min {
 			return "", fmt.Errorf("%s 范围过宽（IPv4 至少 /%d、IPv6 至少 /%d）", target, minPrefixV4, minPrefixV6)
 		}
@@ -56,7 +63,7 @@ func NormalizeTarget(kind, target string, protected []netip.Addr) (string, error
 			return "", fmt.Errorf("%s 不能封锁", target)
 		}
 		for _, p := range protected {
-			if prefix.Contains(p) {
+			if prefix.Contains(p.Unmap()) {
 				return "", fmt.Errorf("%s 包含 server 地址 %s，封锁后将收不到解除指令", target, p)
 			}
 		}
@@ -92,6 +99,49 @@ func NormalizeTarget(kind, target string, protected []netip.Addr) (string, error
 		return strings.ToLower(target), nil
 	}
 	return "", fmt.Errorf("%s 不需要目标", kind)
+}
+
+// ManagementNetworks 保存 SSH 管理通道的来源地址和网段。
+type ManagementNetworks []netip.Prefix
+
+func ParseManagementNetworks(value string) (ManagementNetworks, error) {
+	var networks ManagementNetworks
+	for _, item := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' || r == '\r' }) {
+		prefix, err := network(item)
+		if err != nil || !prefix.IsValid() || prefix.Addr().Zone() != "" {
+			return nil, fmt.Errorf("无效的 SSH 管理地址或网段 %q", item)
+		}
+		networks = append(networks, unmapPrefix(prefix))
+	}
+	return networks, nil
+}
+
+func unmapPrefix(p netip.Prefix) netip.Prefix {
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+	}
+	return p
+}
+
+func (h *Hub) NormalizeBlockTarget(target string, endpoints []string) (string, error) {
+	target, err := NormalizeTarget("block_network", target, ProtectedAddrs(endpoints))
+	if err != nil || len(h.ManagementNetworks) == 0 {
+		return target, err
+	}
+	prefix, err := network(target)
+	if err != nil {
+		return "", err
+	}
+	if !prefix.IsValid() || prefix.Addr().Zone() != "" {
+		return "", errors.New("已启用 SSH 管理通道保护，封禁目标必须是明确的 IP 或网段")
+	}
+	prefix = unmapPrefix(prefix)
+	for _, protected := range h.ManagementNetworks {
+		if prefix.Overlaps(protected) {
+			return "", fmt.Errorf("目标 %s 与 SSH 管理网段 %s 重叠", target, protected)
+		}
+	}
+	return target, nil
 }
 
 // network 解析封锁目标：IP、网段返回对应网段；域名返回零值网段

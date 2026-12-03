@@ -376,6 +376,26 @@ func (_u *ContainmentUpdate) ClearDecidedBy() *ContainmentUpdate {
 	return _u
 }
 
+// SetApprovedAt sets the "approved_at" field.
+func (_u *ContainmentUpdate) SetApprovedAt(v time.Time) *ContainmentUpdate {
+	_u.mutation.SetApprovedAt(v)
+	return _u
+}
+
+// SetNillableApprovedAt sets the "approved_at" field if the given value is not nil.
+func (_u *ContainmentUpdate) SetNillableApprovedAt(v *time.Time) *ContainmentUpdate {
+	if v != nil {
+		_u.SetApprovedAt(*v)
+	}
+	return _u
+}
+
+// ClearApprovedAt clears the value of the "approved_at" field.
+func (_u *ContainmentUpdate) ClearApprovedAt() *ContainmentUpdate {
+	_u.mutation.ClearApprovedAt()
+	return _u
+}
+
 // SetReviews sets the "reviews" field.
 func (_u *ContainmentUpdate) SetReviews(v int) *ContainmentUpdate {
 	_u.mutation.ResetReviews()
@@ -548,6 +568,12 @@ func (_u *ContainmentUpdate) sqlSave(ctx context.Context) (_node int, err error)
 	}
 	if _u.mutation.DecidedByCleared() {
 		_spec.ClearField(containment.FieldDecidedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.ApprovedAt(); ok {
+		_spec.SetField(containment.FieldApprovedAt, field.TypeTime, value)
+	}
+	if _u.mutation.ApprovedAtCleared() {
+		_spec.ClearField(containment.FieldApprovedAt, field.TypeTime)
 	}
 	if value, ok := _u.mutation.Reviews(); ok {
 		_spec.SetField(containment.FieldReviews, field.TypeInt, value)
@@ -922,6 +948,26 @@ func (_u *ContainmentUpdateOne) ClearDecidedBy() *ContainmentUpdateOne {
 	return _u
 }
 
+// SetApprovedAt sets the "approved_at" field.
+func (_u *ContainmentUpdateOne) SetApprovedAt(v time.Time) *ContainmentUpdateOne {
+	_u.mutation.SetApprovedAt(v)
+	return _u
+}
+
+// SetNillableApprovedAt sets the "approved_at" field if the given value is not nil.
+func (_u *ContainmentUpdateOne) SetNillableApprovedAt(v *time.Time) *ContainmentUpdateOne {
+	if v != nil {
+		_u.SetApprovedAt(*v)
+	}
+	return _u
+}
+
+// ClearApprovedAt clears the value of the "approved_at" field.
+func (_u *ContainmentUpdateOne) ClearApprovedAt() *ContainmentUpdateOne {
+	_u.mutation.ClearApprovedAt()
+	return _u
+}
+
 // SetReviews sets the "reviews" field.
 func (_u *ContainmentUpdateOne) SetReviews(v int) *ContainmentUpdateOne {
 	_u.mutation.ResetReviews()
@@ -1124,6 +1170,12 @@ func (_u *ContainmentUpdateOne) sqlSave(ctx context.Context) (_node *Containment
 	}
 	if _u.mutation.DecidedByCleared() {
 		_spec.ClearField(containment.FieldDecidedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.ApprovedAt(); ok {
+		_spec.SetField(containment.FieldApprovedAt, field.TypeTime, value)
+	}
+	if _u.mutation.ApprovedAtCleared() {
+		_spec.ClearField(containment.FieldApprovedAt, field.TypeTime)
 	}
 	if value, ok := _u.mutation.Reviews(); ok {
 		_spec.SetField(containment.FieldReviews, field.TypeInt, value)

@@ -6,7 +6,13 @@ import (
 
 	"openxdr/server/ent"
 	entcontainment "openxdr/server/ent/containment"
+	"openxdr/server/ent/predicate"
 )
+
+func dispatchedSince(since time.Time) predicate.Containment {
+	return entcontainment.Or(entcontainment.ApprovedAtGTE(since),
+		entcontainment.And(entcontainment.ApprovedAtIsNil(), entcontainment.CreatedAtGTE(since)))
+}
 
 // Status 自主响应的开关、范围与熔断计数，给页面展示
 type Status struct {
@@ -29,12 +35,12 @@ type Status struct {
 // StatusOf engine 为 nil 表示没开 RESPONSE_ENABLED；计数照样给，开关之前留下的记录也要看得到
 func StatusOf(ctx context.Context, db *ent.Client, engine *Engine) (Status, error) {
 	hour := time.Now().Add(-time.Hour)
-	executed, err := db.Containment.Query().Where(entcontainment.CreatedAtGTE(hour),
+	executed, err := db.Containment.Query().Where(dispatchedSince(hour),
 		entcontainment.StateIn(entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted)).Count(ctx)
 	if err != nil {
 		return Status{}, err
 	}
-	pendingLastHour, err := db.Containment.Query().Where(entcontainment.CreatedAtGTE(hour),
+	pendingLastHour, err := db.Containment.Query().Where(dispatchedSince(hour),
 		entcontainment.StateEQ(entcontainment.StatePending)).Count(ctx)
 	if err != nil {
 		return Status{}, err
