@@ -588,13 +588,18 @@ func startAssetMap(ctx context.Context, db *sql.DB, client *ent.Client, llmFor f
 // startTriage 研判引擎：AI 带只读调查工具逐个研判 incident。结论驱动的处置在自主响应引擎里（containment/verdict.go）
 func startTriage(ctx context.Context, db *sql.DB, client *ent.Client, rules sigma.Catalog, llmFor func(string) *triage.LLM) *triage.Engine {
 	return &triage.Engine{
-		DB:       client,
-		SQL:      db,
-		Rules:    rules,
-		LLM:      llmFor("triage"),
-		Interval: time.Duration(getenvInt("AI_INTERVAL_SECONDS", 30)) * time.Second,
-		Cooldown: time.Duration(getenvInt("AI_RETRIAGE_COOLDOWN_MINUTES", 30)) * time.Minute,
+		SkipIPIntelOnly: intelIPAutoBlockEnabled(),
+		DB:              client,
+		SQL:             db,
+		Rules:           rules,
+		LLM:             llmFor("triage"),
+		Interval:        time.Duration(getenvInt("AI_INTERVAL_SECONDS", 30)) * time.Second,
+		Cooldown:        time.Duration(getenvInt("AI_RETRIAGE_COOLDOWN_MINUTES", 30)) * time.Minute,
 	}
+}
+
+func intelIPAutoBlockEnabled() bool {
+	return os.Getenv("RESPONSE_ENABLED") == "true" && os.Getenv("CONTAINMENT_AUTO_BLOCK_INTEL_IP") == "true"
 }
 
 // startAuditChain 审计防篡改：有指令签名私钥才启用（链密钥由它派生，不在库里）。返回链密钥，没启用为 nil
@@ -663,8 +668,11 @@ func startContainment(ctx context.Context, db *sql.DB, client *ent.Client, hub *
 		// SSO 账号停用：配了 Authentik 处置令牌才有；AUTHENTIK_PROTECTED 里的账号与超级管理员、服务账号永远不停用
 		SSO: authentikAccounts(),
 		// 边界网关：公网地址的封锁在这些主机上一并执行（逗号分隔的主机名，不配就不启用）
-		RequireBlockApproval: true,
-		EdgeHosts:            strings.FieldsFunc(os.Getenv("CONTAINMENT_EDGE_HOSTS"), func(r rune) bool { return r == ',' || r == ' ' }),
+		RequireBlockApproval:     true,
+		AutoBlockIntelIP:         intelIPAutoBlockEnabled(),
+		IntelIPMaxPerHour:        getenvInt("CONTAINMENT_INTEL_IP_MAX_PER_HOUR", 10),
+		IntelIPIncludeProduction: os.Getenv("CONTAINMENT_INTEL_IP_INCLUDE_PRODUCTION") == "true",
+		EdgeHosts:                strings.FieldsFunc(os.Getenv("CONTAINMENT_EDGE_HOSTS"), func(r rune) bool { return r == ',' || r == ' ' }),
 	}
 	go cluster.RunLeader(ctx, db, "containment", engine.Run)
 	return engine, store
@@ -889,7 +897,7 @@ func startGRPC(db *sql.DB, client *ent.Client, hub *response.Hub, suppressions *
 		slog.Warn("gRPC 未启用 mTLS，采集端通信为明文，仅适合本机调试")
 	}
 	// 证书用途核对在所有 RPC 之前：探针证书进不了 agent 通道，反之亦然
-	grpcServer := grpc.NewServer(append(tlsOpts, grpcsvc.Interceptors()...)...)
+	grpcServer := grpc.NewServer(append(tlsOpts, grpcsvc.Interceptors(client)...)...)
 	// 采集端安装包：一键接入从这里下载，在线 agent / sensor 也按这里的版本自动升级（AGENT_AUTO_UPGRADE=false 都关闭）
 	dists := enroll.NewDists(os.Getenv("AGENT_DIST_DIR"))
 	autoUpgrade := os.Getenv("AGENT_AUTO_UPGRADE") != "false"

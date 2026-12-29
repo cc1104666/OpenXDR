@@ -2277,6 +2277,10 @@ export interface ContainmentStatus {
   ttlHours?: number
   maxPerHour?: number
   executedLastHour: number
+  pendingLastHour?: number
+  intelIPMaxPerHour?: number
+  intelIPLastHour?: number
+  intelIPTripped?: boolean
   pending?: number
   heldLastHour: number
   active: number

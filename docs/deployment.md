@@ -426,31 +426,24 @@ cd server && go run ./cmd/sigmacheck ../sigma/rules
 采集端与 server 之间默认是明文，仅适合本机调试。生产部署必须开双向认证：
 
 ```bash
-cd server && go run ./cmd/gencerts ../certs <server 的域名或 IP>
+cd server && go run ./cmd/gencerts ../certs <server 的域名或 IP> web01 sensor:gw01
 
 # server
 TLS_CA_FILE=certs/ca.crt TLS_CERT_FILE=certs/server.crt TLS_KEY_FILE=certs/server.key ...
 
-# agent / sensor（注意地址是 https）
+# web01 的 agent（注意地址是 https）
 OPENXDR_SERVER=https://<server>:8081 \
-OPENXDR_CA=certs/ca.crt OPENXDR_CERT=certs/client.crt OPENXDR_KEY=certs/client.key ...
+OPENXDR_CA=certs/ca.crt OPENXDR_CERT=certs/agent-web01.crt OPENXDR_KEY=certs/agent-web01.key ...
 ```
 
 三个变量必须同时配置，只配一部分会直接报错而不是悄悄降级成明文。
 目录里已有 `ca.crt`/`ca.key` 时 gencerts 沿用这个 CA 只签新证书，不会让已发出的证书失效。
 
-通用 client 证书所有采集端共用，持证者可以冒充任何主机上报。给 agent 逐台发
-绑定证书可以消除这一点（sensor 用在线接入签发的 `sensor:<主机名>` 证书，同样只能以本机身份上报、进不了 agent 通道）：
-
-```bash
-# 在通用证书之外，为 web01、db01 各签一张身份绑定的证书
-go run ./cmd/gencerts ../certs <server 地址> web01 db01
-
-# web01 上的 agent 用自己的证书，server 会强制它只能以 web01 的身份注册、上报、接收指令
-OPENXDR_CERT=certs/agent-web01.crt OPENXDR_KEY=certs/agent-web01.key ...
-```
-
-绑定是证书自身的属性（CN 前缀 `host:`），失陷主机拿自己的证书冒充不了别人。
+旧版通用 `client.crt` 在 mTLS 下不再受信任。升级前须给仍使用通用证书的采集端换发绑定证书，
+可通过在线接入或 `gencerts` 签发。探针 `gw01` 使用 `sensor-gw01.crt` 与 `sensor-gw01.key`，
+其 CN 与 agent 的 `host:<主机名>` 用途不同，不能互用。
+已经在线登记当前证书指纹的采集端，应继续通过在线接入换发，而不是离线覆盖证书；
+接入成功后旧证书不再被接受。
 
 ## 配置
 
@@ -533,7 +526,10 @@ server 全部通过环境变量配置，均有默认值：
 | `MAINTENANCE_PATRONI_USER` | `patroni-admin` | 夜间维护切换数据库主节点用的 Patroni 接口账号（密码取 `PATRONI_RESTAPI_PASSWORD`） |
 | `CONTAINMENT_TTL_HOURS` | `24` | 处置租约长度，从最后一条证据算起；证据持续就续期。到期时配了模型先请 AI 复核（解除或续期，出错按续期、一小时后再问），没配模型直接解除；租约最长 7 天 |
 | `SELFWATCH_PATRONI_URL` | 空（HA 编排默认 `http://127.0.0.1:8008/config`） | 自身监控：每分钟读本机 Patroni 动态配置与基线比对，被改就出 `xdr:control-plane-change` 告警（改 pg_hba、`*_command`、预加载库等 5 级，其余 3 级）。不配只检查平台节点 agent 掉线（`xdr:core-agent-silent`，4 级） |
-| `CONTAINMENT_MAX_PER_HOUR` | `10` | 一小时内最多生效的自动处置数，超出熔断（只记录不执行）；另有组内同时隔离不超过纳管主机 20% 的上限 |
+| `CONTAINMENT_MAX_PER_HOUR` | `10` | 普通响应的滚动一小时配额，计入已执行与待回执的动作（包括已批准并下发的动作）；另有组内同时隔离不超过纳管主机 20% 的上限 |
+| `CONTAINMENT_AUTO_BLOCK_INTEL_IP` | `false` | 同时启用 `RESPONSE_ENABLED` 时，不按情报严重度筛选；命中当前有效的 IP 情报后，只在告警主机封禁该 IP，不等待审批，也不扩大至边界网关。纯 IP 情报事件不进入自动 AI 研判；混合事件仍研判，其他证据按原规则处置。封禁到期无需 AI 复核。同一条 IP 情报不触发结束进程或隔离。其他封禁继续审批；保留自主响应范围、管理通道保护、豁免、租约、审计和熔断 |
+| `CONTAINMENT_INTEL_IP_INCLUDE_PRODUCTION` | `false` | 仅在 IP 情报自动封禁已开启时有效；设为 `true` 后，该专项策略覆盖实验和生产等级，排除核心资产。不会改变其他处置策略的 `CONTAINMENT_SCOPE` |
+| `CONTAINMENT_INTEL_IP_MAX_PER_HOUR` | `10` | IP 情报本机自动封禁的独立滚动一小时配额，配置为非正数时使用默认值。事件全部告警均为 IP 情报，且每个告警主机和目标均有仍生效的封禁及 Agent 成功回执时，系统直接结案并记录审计。人工接管或锁定的事件保留人工处理 |
 | `UEBA_LEARNING_DAYS` | `7` | 首次出现检测的按资产学习期 |
 | `BEACON_ENABLED` | `1` | 外联心跳检测（新出现的规律公网外联），0 关闭 |
 | `COLLECTOR_DROP_ALERT` | `1000` | 一分钟内丢弃这么多事件就推「采集异常」，0 不看丢事件；采集器降级或缓存写不进去照常推送 |

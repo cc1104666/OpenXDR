@@ -21,11 +21,15 @@ type Status struct {
 	TTLHours         int    `json:"ttlHours,omitempty"`
 	MaxPerHour       int    `json:"maxPerHour,omitempty"`
 	ExecutedLastHour int    `json:"executedLastHour"`
+	PendingLastHour  int    `json:"pendingLastHour"`
 	Pending          int    `json:"pending"`
 	HeldLastHour     int    `json:"heldLastHour"`
 	Active           int    `json:"active"`
 	// 熔断中：一小时内已生效与待确认的处置达到上限，新的决定只记录不执行
-	Tripped bool `json:"tripped"`
+	Tripped           bool `json:"tripped"`
+	IntelIPMaxPerHour int  `json:"intelIPMaxPerHour,omitempty"`
+	IntelIPLastHour   int  `json:"intelIPLastHour"`
+	IntelIPTripped    bool `json:"intelIPTripped,omitempty"`
 	// 没开 RESPONSE_ENABLED，控制台开关无效
 	Unavailable   bool `json:"unavailable,omitempty"`
 	EnabledLocked bool `json:"enabledLocked,omitempty"`
@@ -34,14 +38,24 @@ type Status struct {
 
 // StatusOf engine 为 nil 表示没开 RESPONSE_ENABLED；计数照样给，开关之前留下的记录也要看得到
 func StatusOf(ctx context.Context, db *ent.Client, engine *Engine) (Status, error) {
-	hour := time.Now().Add(-time.Hour)
-	executed, err := db.Containment.Query().Where(dispatchedSince(hour),
-		entcontainment.StateIn(entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted)).Count(ctx)
+	now := time.Now()
+	if engine != nil {
+		now = engine.now()
+	}
+	hour := now.Add(-time.Hour)
+	recent := db.Containment.Query().Where(dispatchedSince(hour))
+	executedQuery := recent.Clone().Where(
+		entcontainment.StateIn(entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted))
+	pendingQuery := recent.Clone().Where(entcontainment.StateEQ(entcontainment.StatePending))
+	if engine != nil && engine.AutoBlockIntelIP {
+		executedQuery.Where(entcontainment.Not(intelIPBlock()))
+		pendingQuery.Where(entcontainment.Not(intelIPBlock()))
+	}
+	executed, err := executedQuery.Count(ctx)
 	if err != nil {
 		return Status{}, err
 	}
-	pendingLastHour, err := db.Containment.Query().Where(dispatchedSince(hour),
-		entcontainment.StateEQ(entcontainment.StatePending)).Count(ctx)
+	pendingLastHour, err := pendingQuery.Count(ctx)
 	if err != nil {
 		return Status{}, err
 	}
@@ -57,7 +71,7 @@ func StatusOf(ctx context.Context, db *ent.Client, engine *Engine) (Status, erro
 	if err != nil {
 		return Status{}, err
 	}
-	st := Status{ExecutedLastHour: executed, Pending: pending, HeldLastHour: held, Active: active, Unavailable: engine == nil}
+	st := Status{ExecutedLastHour: executed, PendingLastHour: pendingLastHour, Pending: pending, HeldLastHour: held, Active: active, Unavailable: engine == nil}
 	if engine == nil {
 		return st, nil
 	}
@@ -68,5 +82,14 @@ func StatusOf(ctx context.Context, db *ent.Client, engine *Engine) (Status, erro
 	st.Enabled, st.Scope, st.EnabledLocked, st.ScopeLocked = v.Enabled, v.Scope, v.EnabledLocked, v.ScopeLocked
 	st.TTLHours, st.MaxPerHour = int(engine.TTL/time.Hour), engine.MaxPerHour
 	st.Tripped = v.Enabled && (executed+pendingLastHour) >= engine.MaxPerHour
+	if engine.AutoBlockIntelIP {
+		st.IntelIPMaxPerHour = engine.intelIPLimit()
+		st.IntelIPLastHour, err = recent.Where(intelIPBlock(),
+			entcontainment.StateIn(entcontainment.StatePending, entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted)).Count(ctx)
+		if err != nil {
+			return Status{}, err
+		}
+		st.IntelIPTripped = v.Enabled && st.IntelIPLastHour >= st.IntelIPMaxPerHour
+	}
 	return st, nil
 }

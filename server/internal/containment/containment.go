@@ -65,7 +65,13 @@ type Engine struct {
 	// 慢路径：研判结论驱动的处置门槛（见 verdict.go）；Notify 推送待审批处置，nil 不推
 	Verdicts             VerdictPolicy
 	RequireBlockApproval bool
-	Notify               func(ctx context.Context, title, text, path string) error
+	// 只允许有效 IP 情报的本机封禁自动执行；其他网络封禁仍走原审批策略。
+	AutoBlockIntelIP bool
+	// IP 情报本机封禁独享滚动一小时的处置配额。
+	IntelIPMaxPerHour int
+	// 只拓宽 IP 情报快路径到生产等级，不改全局 Scope，也不包括核心资产。
+	IntelIPIncludeProduction bool
+	Notify                   func(ctx context.Context, title, text, path string) error
 	// SSO 账号的停用与恢复（Authentik），nil 时不停用 SSO 账号
 	SSO SSOAccounts
 	// 边界网关的主机名（CONTAINMENT_EDGE_HOSTS）：公网地址的封锁在这些主机上一并执行，见 edge.go
@@ -137,16 +143,20 @@ func (e *Engine) Tick(ctx context.Context) error {
 			return err
 		}
 	}
+	var closeErr error
+	if e.AutoBlockIntelIP {
+		closeErr = e.closeIntelIPIncidents(ctx)
+	}
 	if err := e.expireProposals(ctx); err != nil {
-		return err
+		return errors.Join(closeErr, err)
 	}
 	if err := e.liftCleared(ctx); err != nil {
-		return err
+		return errors.Join(closeErr, err)
 	}
 	if err := e.expire(ctx); err != nil {
-		return err
+		return errors.Join(closeErr, err)
 	}
-	return response.AutoVerifyCommands(ctx, e.SQL, e.now())
+	return errors.Join(closeErr, response.AutoVerifyCommands(ctx, e.SQL, e.now()))
 }
 
 // on 读本轮开关与范围；读不到按关闭处理，拿不准就不动手
@@ -548,6 +558,8 @@ type action struct {
 	why string
 	// 慢路径用：这个动作依据的告警
 	alert *ent.Alert
+	// 仅由 IP 情报快路径设置，不得传递给边界网关或 AI 研判动作。
+	intelLocalBlock bool
 }
 
 func (a action) key() string { return a.asset.ID.String() + "|" + a.kind + "|" + a.target }
@@ -563,7 +575,7 @@ type plan struct {
 func (e *Engine) react(ctx context.Context) error {
 	now := e.now()
 	alerts, err := e.DB.Alert.Query().
-		Where(signalAlerts(), alert.AssetIDNotNil(), alert.CommandIDIsNil(), alert.HealthcheckEQ(false),
+		Where(e.signalAlerts(), alert.AssetIDNotNil(), alert.CommandIDIsNil(), alert.HealthcheckEQ(false),
 			alert.Or(alert.AutomationIDIsNil(), alert.RuleIDIn(noTrustSignals...)),
 			alert.Or(alert.LastTsGTE(now.Add(-lookback)), alert.And(alert.LastTsIsNil(), alert.TsGTE(now.Add(-lookback)))),
 			alert.TsLTE(now)).
@@ -681,7 +693,7 @@ func (e *Engine) decide(ctx context.Context, al *ent.Alert, source *ent.Asset, a
 		}
 		return nil
 	}
-	if a.kind == "block_network" && e.RequireBlockApproval {
+	if a.kind == "block_network" && e.RequireBlockApproval && !a.intelLocalBlock {
 		_, err := e.proposeAction(ctx, al, source, a, last, al.RuleID)
 		return err
 	}
@@ -854,15 +866,22 @@ ORDER BY e.ts DESC LIMIT 1`, asset, guid, since.Add(-time.Minute), e.now(), strc
 // fuse 熔断：返回非空表示挡下。计入真正生效过与待确认（pending）的处置；确定没送到的（failed）不算，
 // 否则几台没装 agent 的受害主机就能把熔断顶满
 func (e *Engine) fuse(ctx context.Context, a action) (string, error) {
-	executed, err := e.DB.Containment.Query().
+	query := e.DB.Containment.Query().
 		Where(dispatchedSince(e.now().Add(-time.Hour)),
-			entcontainment.StateIn(entcontainment.StatePending, entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted)).
-		Count(ctx)
+			entcontainment.StateIn(entcontainment.StatePending, entcontainment.StateActive, entcontainment.StateExpired, entcontainment.StateExecuted, entcontainment.StateLifted))
+	limit, scope := e.MaxPerHour, "普通响应"
+	if a.intelLocalBlock {
+		query.Where(intelIPBlock())
+		limit, scope = e.intelIPLimit(), "IP 情报封禁"
+	} else if e.AutoBlockIntelIP {
+		query.Where(entcontainment.Not(intelIPBlock()))
+	}
+	executed, err := query.Count(ctx)
 	if err != nil {
 		return "", err
 	}
-	if executed >= e.MaxPerHour {
-		return fmt.Sprintf("熔断：一小时内已自动处置 %d 次（上限 %d）", executed, e.MaxPerHour), nil
+	if executed >= limit {
+		return fmt.Sprintf("熔断：%s一小时内已预占或执行 %d 次（上限 %d）", scope, executed, limit), nil
 	}
 	if a.kind != "isolate_host" || a.asset.GroupID == nil {
 		return "", nil
@@ -942,6 +961,8 @@ func (e *Engine) expire(ctx context.Context) error {
 				reason = appendReasonOnce(reason, "已到最长期限 7 天，不再复核，解除")
 			case c.Kind == "block_network" && c.DecidedBy != nil:
 				reason = appendReasonOnce(reason, "人工批准的封禁到期解除")
+			case e.AutoBlockIntelIP && c.Kind == "block_network" && c.Role == "host" && c.Signal == intelIPPrefix+c.Target:
+				reason = appendReasonOnce(reason, "IP 情报封禁租约到期，不调用 AI 复核")
 			case e.LLM != nil && e.LLM.Enabled():
 				v := e.review(ctx, c)
 				if !v.lift {

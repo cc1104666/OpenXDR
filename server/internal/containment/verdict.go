@@ -139,10 +139,15 @@ type verdictStep struct {
 
 // verdictPlan 从事件的告警证据里找处置对象，每台主机先取最小的动作
 func (e *Engine) verdictPlan(ctx context.Context, inc *ent.Incident, v verdictOf, auto bool) ([]verdictStep, error) {
-	alerts, err := e.DB.Alert.Query().
+	query := e.DB.Alert.Query().
 		Where(alert.IncidentIDEQ(inc.ID), alert.AssetIDNotNil(), alert.SeverityGTE(verdictMinSeverity),
 			alert.CommandIDIsNil(), alert.AutomationIDIsNil(), alert.HealthcheckEQ(false),
-			alert.Not(alert.RuleIDHasPrefix(decoy.ObservationRulePrefix))).
+			alert.Not(alert.RuleIDHasPrefix(decoy.ObservationRulePrefix)))
+	if e.AutoBlockIntelIP {
+		// IP 情报单独处理，不能因同一条证据再推导结束进程、隔离或其他封锁地址。
+		query.Where(alert.Not(alert.RuleIDHasPrefix(intelIPPrefix)))
+	}
+	alerts, err := query.
 		Order(ent.Desc(alert.FieldSeverity), ent.Desc(alert.FieldTs)).
 		Limit(50).All(ctx)
 	if err != nil {

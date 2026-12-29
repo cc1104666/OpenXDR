@@ -93,6 +93,8 @@ type Engine struct {
 	Interval                time.Duration
 	// Cooldown 已研判的 incident 又并入普通新证据时，距上次研判至少隔这么久才重研判；升级类证据不等
 	Cooldown time.Duration
+	// 只有 IP 情报告警的事件由确定性策略处理，不调用模型，也不伪造研判结论。
+	SkipIPIntelOnly bool
 	// Rules 用于把上下文里的规则 UUID 翻译成标题，模型看得懂才判得准
 	Rules interface{ TitleOf(id string) string }
 	// EndpointEvidence 受控端点只读模板补证回调（由 agentchat/commandgate 注入），nil 表示未启用
@@ -180,12 +182,21 @@ func (e *Engine) batch(ctx context.Context) error {
 //   - 重研判里升级类（Urgent）不等冷却，普通新证据（Retriage）要距上次研判满 Cooldown；
 //     两类都按上次研判时刻排（刚研判过的排后面），升级类在前，至少留 retriageSlots 个名额，新事件不满时补满；
 //   - 失败退避中的都不取。
+func (e *Engine) eligibleForTriage() *ent.IncidentQuery {
+	q := e.DB.Incident.Query()
+	if e.SkipIPIntelOnly {
+		q.Where(incident.Or(incident.Not(incident.HasAlerts()),
+			incident.HasAlertsWith(alert.Not(alert.RuleIDHasPrefix("intel:ip:")))))
+	}
+	return q
+}
+
 func (e *Engine) queue(ctx context.Context, now time.Time) ([]*ent.Incident, error) {
 	if err := e.pauseExhaustedCapabilityWork(ctx, now); err != nil {
 		return nil, err
 	}
 	ready := incident.Or(incident.TriageRetryAtIsNil(), incident.TriageRetryAtLTE(now))
-	fresh, err := e.DB.Incident.Query().
+	fresh, err := e.eligibleForTriage().
 		Where(incident.StatusEQ("open"), ready).
 		Order(ent.Asc(incident.FieldCreatedAt)).
 		Limit(batchSize).
@@ -193,7 +204,7 @@ func (e *Engine) queue(ctx context.Context, now time.Time) ([]*ent.Incident, err
 	if err != nil {
 		return nil, err
 	}
-	urgent, err := e.DB.Incident.Query().
+	urgent, err := e.eligibleForTriage().
 		Where(review.Urgent(), ready).
 		Order(lastLooked).
 		Limit(batchSize).
@@ -201,7 +212,7 @@ func (e *Engine) queue(ctx context.Context, now time.Time) ([]*ent.Incident, err
 	if err != nil {
 		return nil, err
 	}
-	due, err := e.DB.Incident.Query().
+	due, err := e.eligibleForTriage().
 		Where(review.Retriage(), incident.Not(review.Urgent()), ready,
 			incident.Or(incident.TriagedAtIsNil(), incident.TriagedAtLTE(now.Add(-e.Cooldown)))).
 		Order(lastLooked).
@@ -217,14 +228,14 @@ func (e *Engine) queue(ctx context.Context, now time.Time) ([]*ent.Incident, err
 		return queued, nil
 	}
 	// 能力升级只使用空余名额，每批最多一条，不挤占新事件和新增证据。
-	upgrade, err := e.DB.Incident.Query().Where(capabilityDue(now, e.Cooldown)).
+	upgrade, err := e.eligibleForTriage().Where(capabilityDue(now, e.Cooldown)).
 		Order(lastLooked).Limit(1).All(ctx)
 	if err != nil {
 		return nil, err
 	}
 	queued = append(queued, upgrade...)
 	if len(queued) < batchSize {
-		followup, err := e.DB.Incident.Query().Where(ready, incidentwork.Due(now), incident.Not(capabilityPending())).Order(ent.Asc(incident.FieldWorkNextCheckAt)).Limit(1).All(ctx)
+		followup, err := e.eligibleForTriage().Where(ready, incidentwork.Due(now), incident.Not(capabilityPending())).Order(ent.Asc(incident.FieldWorkNextCheckAt)).Limit(1).All(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -276,6 +287,12 @@ func (e *Engine) backoff(ctx context.Context, inc *ent.Incident, now time.Time) 
 
 // triageOne 研判一个 incident 并落库。取上下文的时刻记为 triaged_at：研判期间并进来的证据晚于它，仍算待重研判
 func (e *Engine) triageOne(ctx context.Context, inc *ent.Incident) (runErr error) {
+	if e.SkipIPIntelOnly {
+		eligible, err := e.eligibleForTriage().Where(incident.IDEQ(inc.ID)).Exist(ctx)
+		if err != nil || !eligible {
+			return err
+		}
+	}
 	started := time.Now().UTC().Truncate(time.Microsecond)
 	base, model, key := e.LLM.endpoint()
 	row, err := e.beginRun(ctx, inc, started, model)
