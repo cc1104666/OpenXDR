@@ -1,0 +1,167 @@
+# OpenXDR 单机部署（install.sh 生成 .env、证书与 Caddyfile 后拉起）。
+# 对外只开三个口：80 / 443 是 Caddy（控制台 HTTPS，域名模式下自动申请证书），8081 是 agent / sensor 的 mTLS gRPC。
+# 升级：改 .env 里的 OPENXDR_VERSION 后 docker compose pull && docker compose up -d，或重新跑 install.sh。
+name: openxdr
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  nats:
+    image: nats:2.11-alpine
+    command: ["--config", "/etc/nats/openxdr.conf"]
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - natsdata:/data
+      - ./nats.conf:/etc/nats/openxdr.conf:ro
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: openxdr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?缺少 POSTGRES_PASSWORD，先运行 install.sh}
+      POSTGRES_DB: openxdr
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openxdr"]
+      interval: 5s
+      retries: 20
+
+  server:
+    stop_grace_period: 30s  # 停机时等进行中的定时任务把运行记成 interrupted，交给接手的节点重跑；Docker 默认只给 10 秒
+    # 镜像自带默认规则、预设任务与 agent 安装包；升级镜像，在线 agent 跟着自动升级
+    image: ghcr.io/yaklang/openxdr-server:${OPENXDR_VERSION:-latest}
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://openxdr:${POSTGRES_PASSWORD}@postgres:5432/openxdr?sslmode=disable
+      NATS_URL: nats://nats:4222
+      QUEUE_REPLICAS: 1
+      THREATBOOK_API_KEY: ${THREATBOOK_API_KEY:-}
+      THREATBOOK_PER_MINUTE: ${THREATBOOK_PER_MINUTE:-5}
+      THREATBOOK_PER_DAY: ${THREATBOOK_PER_DAY:-100}
+      ABUSE_CH_AUTH_KEY: ${ABUSE_CH_AUTH_KEY:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # 文档导入的凭据与控制台保存的模型密钥都用它加密；丢了就解不开，和数据库一起备份
+      HOST_CREDENTIAL_KEY: ${HOST_CREDENTIAL_KEY:?缺少 HOST_CREDENTIAL_KEY，先运行 install.sh}
+      # 采集端 mTLS 与主机证书在线签发
+      TLS_CA_FILE: /certs/ca.crt
+      TLS_CERT_FILE: /certs/server.crt
+      TLS_KEY_FILE: /certs/server.key
+      TLS_CA_KEY_FILE: /certs/ca.key
+      # 响应指令签名私钥：agent 首次注册就固定它的公钥，换了全网指令都会被拒，和 CA 一起备份
+      COMMAND_SIGNING_KEY_FILE: /certs/command-signing.key
+      # 控制台「添加主机」给出的安装命令用这两个地址
+      ENROLL_PUBLIC_URL: https://${OPENXDR_HOST}
+      TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
+      ENROLL_GRPC_URL: https://${OPENXDR_HOST}:8081
+      WEBHOOK_LINK_BASE: https://${OPENXDR_HOST}
+      # 请求经 Caddy → web → server 两跳，都在下面这个固定网段里
+      TRUSTED_PROXIES: 172.31.250.0/24
+      # 模型端点、模型名与密钥也可以装好后在控制台「系统设置 → AI 模型」里填
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      PI_MODEL: ${PI_MODEL:-}
+      # Pi 每次模型调用的输出上限；模型服务不接受这么大时调小
+      PI_MAX_OUTPUT_TOKENS: ${PI_MAX_OUTPUT_TOKENS:-32768}
+      # 模型的上下文窗口（token），0 用默认值；按模型服务的实际上限设置
+      PI_CONTEXT_WINDOW: ${PI_CONTEXT_WINDOW:-0}
+      # AI 写给人看的时间按此时区换算（证据一律是 UTC）
+      DISPLAY_TZ: ${DISPLAY_TZ:-Asia/Shanghai}
+      # 自部署 vLLM 且模型名是路径（如 /model）时设 true，后台短输出才能关掉思考
+      AI_TEMPLATE_NO_THINKING: ${AI_TEMPLATE_NO_THINKING:-false}
+      # 每组近 24 小时 Pi 用量上限（输入加输出 token），0 不限
+      PI_GROUP_DAILY_TOKENS: ${PI_GROUP_DAILY_TOKENS:-0}
+      RESPONSE_ENABLED: ${RESPONSE_ENABLED:-false}
+      # 隔离主机时放行的 server 地址（IP:8081）；不配则不隔离主机，其余处置照常
+      ISOLATION_ALLOW: ${ISOLATION_ALLOW:-}
+      SSH_MANAGEMENT_NETWORKS: ${SSH_MANAGEMENT_NETWORKS:-}
+      # 自主响应：确定性信号命中直接遏制，默认关闭；SCOPE=lab 只处置涉及实验等级主机的攻击，all 不限
+      CONTAINMENT_ENABLED: ${CONTAINMENT_ENABLED:-}
+      CONTAINMENT_SCOPE: ${CONTAINMENT_SCOPE:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      # 跨事件的计数与序列检测（开发中，默认关闭）：在 .env 写 TEMPORAL_RULES_PATH=/opt/openxdr/temporal-rules 开启，规则已随镜像带上
+      TEMPORAL_RULES_PATH: ${TEMPORAL_RULES_PATH:-}
+      DYGK_CONTROL_SOCKET: /run/openxdr/deception/control.sock
+    volumes:
+      - ./certs:/certs:ro
+      - deception-control:/run/openxdr/deception
+    # web 的 nginx 只在启动时解析一次 server：地址固定，单独重建 server 后控制台才不会 502
+    networks:
+      default:
+        ipv4_address: 172.31.250.250
+    ports:
+      - "8081:8081"
+
+  deception:
+    profiles: [dygk]
+    image: ghcr.io/yaklang/openxdr-deception:${DYGK_VERSION:-latest}
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - server
+    environment:
+      DYGK_CONTROL_SOCKET: /run/openxdr/deception/control.sock
+      DYGK_STATE_DIR: /data
+      DYGK_LISTEN_HOST: 0.0.0.0
+    volumes:
+      - deception-control:/run/openxdr/deception
+      - deception-data:/data
+    ports:
+      - "${DYGK_BIND_IP:-127.0.0.1}:${DYGK_PORT_RANGE:-18080-18179}:${DYGK_PORT_RANGE:-18080-18179}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 64
+    stop_grace_period: 30s
+
+  web:
+    image: ghcr.io/yaklang/openxdr-web:${OPENXDR_VERSION:-latest}
+    restart: unless-stopped
+    logging: *default-logging
+    # 旧安装升级时 server 从动态地址换到固定地址，web 跟着重启才会重新解析
+    depends_on:
+      server:
+        condition: service_started
+        restart: true
+
+  caddy:
+    image: caddy:2.11.7-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - web
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-certs:/certs:ro
+      - caddydata:/data
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+
+volumes:
+  pgdata:
+  natsdata:
+  caddydata:
+  deception-control:
+  deception-data:

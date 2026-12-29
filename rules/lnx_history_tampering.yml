@@ -1,0 +1,28 @@
+title: Shell History Tampering
+id: 59283b6a-5e10-4c13-9834-e6cb64299287
+status: experimental
+description: 检测清除或禁用 shell 历史记录——入侵后反取证的常见动作
+tags:
+  - attack.defense_evasion
+  - attack.t1070.003
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    CommandLine|contains:
+      - 'unset HISTFILE'
+      - 'HISTFILESIZE=0'
+      - 'HISTSIZE=0'
+      - 'rm ~/.bash_history'
+      - '> ~/.bash_history'
+      - '> $HISTFILE'
+      - '> ~/.bash_history'
+      - '> $HISTFILE'
+      - 'shred ~/.bash_history'
+      - 'ln -sf /dev/null ~/.bash_history'
+  # history -c 要求 history 是独立命令：子串匹配会把 celery 的 `-Q audit_history -c 1` 当成清历史
+  clear:
+    CommandLine|re: '(^|[\s;&|(`''"])history\s+-[a-z]*c'
+  condition: selection or clear
+level: high
